@@ -71,17 +71,26 @@ pub(crate) fn status_text(code: u32) -> String {
     tr(en).to_string()
 }
 
-pub(crate) fn resolve(name: &str) -> Option<Ipv4Addr> {
+// 리터럴 IPv4는 바로 반환하고, 그 밖의 이름은 timeout_ms 안에 풀리지 않으면 None을 반환한다
+pub(crate) fn resolve_with_timeout(name: &str, timeout_ms: u32) -> Option<Ipv4Addr> {
     if let Ok(ip) = name.parse::<Ipv4Addr>() {
         return Some(ip);
     }
-    (name, 0)
-        .to_socket_addrs()
-        .ok()?
-        .find_map(|addr| match addr.ip() {
-            IpAddr::V4(v4) => Some(v4),
-            IpAddr::V6(_) => None,
-        })
+    let (tx, rx) = mpsc::channel();
+    let host = name.to_string();
+    // DNS가 느려도 라운드가 막히지 않도록 조회를 별도 스레드에서 돌린다
+    std::thread::spawn(move || {
+        let found = (host.as_str(), 0).to_socket_addrs().ok().and_then(|mut addrs| {
+            addrs.find_map(|addr| match addr.ip() {
+                IpAddr::V4(v4) => Some(v4),
+                IpAddr::V6(_) => None,
+            })
+        });
+        let _ = tx.send(found);
+    });
+    rx.recv_timeout(Duration::from_millis(timeout_ms.max(1) as u64))
+        .ok()
+        .flatten()
 }
 
 pub(crate) type Outcome = (bool, Option<f32>, Option<u8>, Option<Ipv4Addr>, String);
@@ -148,7 +157,7 @@ pub(crate) fn icmp_ping(ip: Ipv4Addr, icmp: isize, timeout_ms: u32, size: u32, i
 
 pub(crate) fn do_ping(job: &Job, icmp: isize) -> PingResult {
     let at = Local::now();
-    let Some(ip) = job.ip.or_else(|| resolve(&job.target.name)) else {
+    let Some(ip) = job.ip.or_else(|| resolve_with_timeout(&job.target.name, job.timeout_ms)) else {
         return PingResult {
             host_id: job.host_id,
             ip: None,
@@ -197,5 +206,27 @@ pub(crate) fn run_round(jobs: Vec<Job>, tx: mpsc::Sender<PingResult>) {
     }
     for handle in handles {
         let _ = handle.join();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn literal_ipv4_resolves_instantly() {
+        let start = Instant::now();
+        assert_eq!(resolve_with_timeout("192.0.2.7", 1), Some(Ipv4Addr::new(192, 0, 2, 7)));
+        assert!(start.elapsed() < Duration::from_millis(100));
+    }
+
+    #[test]
+    fn localhost_resolves_within_timeout() {
+        assert_eq!(resolve_with_timeout("localhost", 2_000), Some(Ipv4Addr::LOCALHOST));
+    }
+
+    #[test]
+    fn invalid_name_resolves_to_none() {
+        assert_eq!(resolve_with_timeout("no-such-host.invalid", 2_000), None);
     }
 }
