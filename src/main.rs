@@ -301,6 +301,15 @@ fn save_dark_mode(dark: bool) {
     let _ = std::fs::write(app_path(SETTINGS_FILE), if dark { "dark\n" } else { "light\n" });
 }
 
+// 호스트 이름 앞 상태 아이콘 색: 응답 성공은 파랑, 실패는 빨강, 결과 없음은 표시하지 않음
+fn host_status_color(last_ok: Option<bool>) -> Option<egui::Color32> {
+    match last_ok {
+        Some(true) => Some(egui::Color32::from_rgb(0x1E, 0x88, 0xE5)),
+        Some(false) => Some(egui::Color32::from_rgb(0xE5, 0x39, 0x35)),
+        None => None,
+    }
+}
+
 fn elapsed_ms(start: Instant) -> f32 {
     start.elapsed().as_secs_f64() as f32 * 1000.0
 }
@@ -1344,12 +1353,21 @@ impl eframe::App for App {
                     ui.end_row();
                     for h in self.hosts.iter().filter(|h| self.filter.allows(h.last_ok)) {
                         let s = &h.stats;
-                        if ui
-                            .selectable_label(self.selected == Some(h.id), &h.target.name)
-                            .clicked()
-                        {
-                            clicked = Some(h.id);
-                        }
+                        ui.horizontal(|ui| {
+                            let (icon_rect, _) = ui.allocate_exact_size(
+                                egui::vec2(12.0, 16.0),
+                                egui::Sense::hover(),
+                            );
+                            if let Some(color) = host_status_color(h.last_ok) {
+                                ui.painter().circle_filled(icon_rect.center(), 4.0, color);
+                            }
+                            if ui
+                                .selectable_label(self.selected == Some(h.id), &h.target.name)
+                                .clicked()
+                            {
+                                clicked = Some(h.id);
+                            }
+                        });
                         ui.label(h.ip.map(|i| i.to_string()).unwrap_or_default());
                         ui.label(s.last_reply.map(|i| i.to_string()).unwrap_or_default());
                         ui.label(s.succeed.to_string());
@@ -1490,5 +1508,12 @@ mod tests {
         assert!(!is_newer_version("0.1.0", "0.1.1"));
         assert!(!is_newer_version("not-a-version", "0.1.0"));
         assert_eq!(parse_version("v1.2.3-rc1"), Some((1, 2, 3)));
+    }
+
+    #[test]
+    fn host_status_colors_are_blue_red_and_none() {
+        assert_eq!(host_status_color(Some(true)), Some(egui::Color32::from_rgb(0x1E, 0x88, 0xE5)));
+        assert_eq!(host_status_color(Some(false)), Some(egui::Color32::from_rgb(0xE5, 0x39, 0x35)));
+        assert_eq!(host_status_color(None), None);
     }
 }
