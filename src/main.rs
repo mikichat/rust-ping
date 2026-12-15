@@ -99,6 +99,10 @@ fn main() -> eframe::Result {
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(APP_TITLE)
         .with_inner_size([1200.0, 700.0]);
+    // 창 제목줄과 작업 표시줄 아이콘 (exe 파일 아이콘은 build.rs가 넣는다)
+    if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon/multiping.png")) {
+        viewport = viewport.with_icon(icon);
+    }
     if shot_path.is_some() {
         // 사진 찍기 모드: 포커스를 빼앗지 않고 다른 창 뒤에서도 그린다
         viewport = viewport.with_active(false);

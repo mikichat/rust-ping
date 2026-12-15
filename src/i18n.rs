@@ -147,6 +147,8 @@ pub(crate) fn korean(en: &str) -> Option<&'static str> {
         "release has no {} asset" => "릴리스에 {} 파일이 없습니다",
         "release asset has no download URL" => "릴리스 파일에 다운로드 주소가 없습니다",
         "downloaded file is not a Windows executable" => "받은 파일이 Windows 실행 파일이 아닙니다",
+        "release checksum file is not a valid SHA-256 digest" => "릴리스 체크섬 파일이 올바른 SHA-256 값이 아닙니다",
+        "downloaded file failed SHA-256 verification" => "받은 파일이 SHA-256 검증에 실패했습니다",
         _ => return None,
     })
 }
