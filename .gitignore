@@ -1,4 +1,5 @@
 /target
+/dist
 /shots
 pinginfo_hosts.txt
 pinginfo_settings.txt

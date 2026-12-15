@@ -7,3 +7,5 @@ edition = "2024"
 chrono = { version = "0.4.46", default-features = false, features = ["clock"] }
 eframe = "0.38.0"
 image = { version = "0.25.10", default-features = false, features = ["png"] }
+serde_json = "1"
+ureq = { version = "2.12", default-features = false, features = ["native-tls"] }

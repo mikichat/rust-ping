@@ -17,7 +17,10 @@ const DEFAULT_TTL: u32 = 64;
 const MAX_CONCURRENT: usize = 100;
 const MAX_LOG_PER_HOST: usize = 50_000;
 const SHOW_LOG_ROWS: usize = 500;
-const APP_TITLE: &str = "PingInfoView";
+const APP_TITLE: &str = "MultiPing";
+const GITHUB_REPO: &str = "mikichat/rust-ping";
+const UPDATE_ASSET: &str = "MultiPing.exe";
+const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const HOSTS_FILE: &str = "pinginfo_hosts.txt";
 const SETTINGS_FILE: &str = "pinginfo_settings.txt";
@@ -223,6 +226,20 @@ struct Screenshot {
     done: Arc<AtomicBool>,
 }
 
+#[derive(Clone)]
+struct UpdateInfo {
+    version: String,
+    url: String,
+    notes: String,
+}
+
+enum UpdateEvent {
+    UpToDate { manual: bool },
+    Available { info: UpdateInfo },
+    Error { message: String, manual: bool },
+    Downloaded { result: Result<PathBuf, String> },
+}
+
 struct App {
     hosts: Vec<Host>,
     next_id: u64,
@@ -257,6 +274,13 @@ struct App {
     message: String,
     dark_mode: bool,
     applied_dark: Option<bool>,
+    // 자동 업데이트
+    update_tx: mpsc::Sender<UpdateEvent>,
+    update_rx: mpsc::Receiver<UpdateEvent>,
+    update_busy: bool,
+    update_info: Option<UpdateInfo>,
+    show_update: bool,
+    update_message: String,
     shot: Option<Screenshot>,
 }
 
@@ -500,23 +524,165 @@ fn run_round(jobs: Vec<Job>, tx: mpsc::Sender<PingResult>) {
 }
 
 fn setup_fonts(ctx: &egui::Context) {
-    // 한글 파일 이름이나 설명을 그리려면 Windows 기본 한글 글꼴이 필요하다
-    let Ok(bytes) = std::fs::read("C:/Windows/Fonts/malgun.ttf") else {
-        return;
-    };
+    // Pretendard를 바이너리에 내장해 메뉴와 UI 전체의 기본 글꼴로 쓴다
     let mut fonts = egui::FontDefinitions::default();
-    fonts
-        .font_data
-        .insert("malgun".to_owned(), Arc::new(egui::FontData::from_owned(bytes)));
+    fonts.font_data.insert(
+        "pretendard".to_owned(),
+        Arc::new(egui::FontData::from_static(include_bytes!(
+            "../assets/fonts/Pretendard-Regular.ttf"
+        ))),
+    );
     for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
-        fonts.families.entry(family).or_default().push("malgun".to_owned());
+        // 기본 글꼴보다 앞에 두어 Pretendard가 우선 쓰이게 한다
+        fonts.families.entry(family).or_default().insert(0, "pretendard".to_owned());
+    }
+    // 내장 글꼴에 없는 글자는 Windows 기본 한글 글꼴로 이어 그린다
+    if let Ok(bytes) = std::fs::read("C:/Windows/Fonts/malgun.ttf") {
+        fonts
+            .font_data
+            .insert("malgun".to_owned(), Arc::new(egui::FontData::from_owned(bytes)));
+        for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+            fonts.families.entry(family).or_default().push("malgun".to_owned());
+        }
     }
     ctx.set_fonts(fonts);
+}
+
+fn parse_version(text: &str) -> Option<(u64, u64, u64)> {
+    let text = text.trim().trim_start_matches(['v', 'V']);
+    let core = text.split(['-', '+']).next()?;
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next().unwrap_or("0").parse().ok()?;
+    let patch = parts.next().unwrap_or("0").parse().ok()?;
+    Some((major, minor, patch))
+}
+
+fn is_newer_version(remote: &str, current: &str) -> bool {
+    match (parse_version(remote), parse_version(current)) {
+        (Some(remote), Some(current)) => remote > current,
+        _ => false,
+    }
+}
+
+// GitHub Releases의 최신 릴리스를 확인하고 더 새 버전이 있으면 다운로드 정보를 돌려준다
+fn check_update() -> Result<Option<UpdateInfo>, String> {
+    let url = format!("https://api.github.com/repos/{GITHUB_REPO}/releases/latest");
+    let response = ureq::get(&url)
+        .set("User-Agent", "MultiPing")
+        .set("Accept", "application/vnd.github+json")
+        .call();
+    let response = match response {
+        Ok(response) => response,
+        // 릴리스가 아직 하나도 없으면 업데이트 없음으로 본다
+        Err(ureq::Error::Status(404, _)) => return Ok(None),
+        Err(e) => return Err(e.to_string()),
+    };
+    let body = response.into_string().map_err(|e| e.to_string())?;
+    let json: serde_json::Value = serde_json::from_str(&body).map_err(|e| e.to_string())?;
+    let version = json["tag_name"]
+        .as_str()
+        .unwrap_or_default()
+        .trim()
+        .trim_start_matches(['v', 'V'])
+        .to_string();
+    if version.is_empty() || !is_newer_version(&version, CURRENT_VERSION) {
+        return Ok(None);
+    }
+    let assets = json["assets"].as_array();
+    let asset = assets
+        .and_then(|assets| {
+            assets
+                .iter()
+                .find(|a| a["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(UPDATE_ASSET)))
+        })
+        .or_else(|| {
+            assets.and_then(|assets| {
+                assets.iter().find(|a| {
+                    a["name"]
+                        .as_str()
+                        .is_some_and(|n| n.to_ascii_lowercase().ends_with(".exe"))
+                })
+            })
+        })
+        .ok_or_else(|| "release has no executable asset".to_string())?;
+    let url = asset["browser_download_url"]
+        .as_str()
+        .ok_or_else(|| "release asset has no download URL".to_string())?
+        .to_string();
+    let notes = json["body"].as_str().unwrap_or_default().trim().to_string();
+    Ok(Some(UpdateInfo { version, url, notes }))
+}
+
+fn download_update(info: &UpdateInfo, dest: &std::path::Path) -> Result<(), String> {
+    let response = ureq::get(&info.url)
+        .set("User-Agent", "MultiPing")
+        .call()
+        .map_err(|e| e.to_string())?;
+    let mut reader = response.into_reader();
+    let mut file = std::fs::File::create(dest).map_err(|e| e.to_string())?;
+    std::io::copy(&mut reader, &mut file).map_err(|e| e.to_string())?;
+    drop(file);
+    // PE 실행 파일인지 확인한다
+    use std::io::Read;
+    let mut head = [0u8; 2];
+    std::fs::File::open(dest)
+        .and_then(|mut f| f.read_exact(&mut head))
+        .map_err(|e| e.to_string())?;
+    if &head != b"MZ" {
+        let _ = std::fs::remove_file(dest);
+        return Err("downloaded file is not a Windows executable".to_string());
+    }
+    Ok(())
+}
+
+// 현재 프로세스가 끝난 뒤 새 실행 파일로 교체하고 다시 시작하는 PowerShell 도우미를 띄운다
+fn spawn_update_helper(new_exe: &std::path::Path) -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let script_path = std::env::temp_dir().join(format!("multiping_update_{}.ps1", std::process::id()));
+    let script = r#"param([int]$WaitPid, [string]$Target, [string]$Source)
+for ($i = 0; $i -lt 200; $i++) {
+    if (-not (Get-Process -Id $WaitPid -ErrorAction SilentlyContinue)) { break }
+    Start-Sleep -Milliseconds 300
+}
+Start-Sleep -Milliseconds 300
+for ($i = 0; $i -lt 30; $i++) {
+    try {
+        [System.IO.File]::Copy($Source, $Target, $true)
+        Remove-Item -LiteralPath $Source -Force -ErrorAction SilentlyContinue
+        break
+    } catch {
+        Start-Sleep -Milliseconds 500
+    }
+}
+if (Test-Path -LiteralPath $Target) {
+    Start-Process -FilePath $Target
+}
+Remove-Item -LiteralPath $MyInvocation.MyCommand.Path -Force -ErrorAction SilentlyContinue
+"#;
+    std::fs::write(&script_path, script).map_err(|e| e.to_string())?;
+    let mut cmd = std::process::Command::new("powershell");
+    cmd.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File"])
+        .arg(&script_path)
+        .args(["-WaitPid", &std::process::id().to_string(), "-Target"])
+        .arg(&exe)
+        .arg("-Source")
+        .arg(new_exe);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd.spawn().map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 impl App {
     fn new(shot_path: Option<PathBuf>) -> Self {
         let (tx, rx) = mpsc::channel();
+        let (update_tx, update_rx) = mpsc::channel();
+        let auto_check = shot_path.is_none();
         let list = std::fs::read_to_string(app_path(HOSTS_FILE))
             .unwrap_or_else(|_| SAMPLE_HOSTS.to_string());
         let mut app = App {
@@ -551,6 +717,12 @@ impl App {
             message: String::new(),
             dark_mode: load_dark_mode(),
             applied_dark: None,
+            update_tx,
+            update_rx,
+            update_busy: auto_check,
+            update_info: None,
+            show_update: false,
+            update_message: String::new(),
             shot: shot_path.map(|path| Screenshot {
                 path,
                 frames: 0,
@@ -562,6 +734,18 @@ impl App {
         if app.start_immediately {
             app.show_options = false;
             app.running = true;
+        }
+        if auto_check {
+            // 시작할 때 조용히 최신 릴리스를 확인한다
+            let tx = app.update_tx.clone();
+            std::thread::spawn(move || {
+                let event = match check_update() {
+                    Ok(Some(info)) => UpdateEvent::Available { info },
+                    Ok(None) => UpdateEvent::UpToDate { manual: false },
+                    Err(message) => UpdateEvent::Error { message, manual: false },
+                };
+                let _ = tx.send(event);
+            });
         }
         app
     }
@@ -804,12 +988,144 @@ impl App {
             None => {}
         }
     }
+
+    fn check_updates(&mut self) {
+        if self.update_busy {
+            return;
+        }
+        self.update_busy = true;
+        self.update_message.clear();
+        self.message = "Checking for updates...".to_string();
+        let tx = self.update_tx.clone();
+        std::thread::spawn(move || {
+            let event = match check_update() {
+                Ok(Some(info)) => UpdateEvent::Available { info },
+                Ok(None) => UpdateEvent::UpToDate { manual: true },
+                Err(message) => UpdateEvent::Error { message, manual: true },
+            };
+            let _ = tx.send(event);
+        });
+    }
+
+    fn start_update_download(&mut self) {
+        let Some(info) = self.update_info.clone() else {
+            return;
+        };
+        if self.update_busy {
+            return;
+        }
+        self.update_busy = true;
+        self.update_message.clear();
+        let tx = self.update_tx.clone();
+        std::thread::spawn(move || {
+            let dest = std::env::temp_dir().join(format!("MultiPing-{}.update.exe", info.version));
+            let result = download_update(&info, &dest).map(|_| dest);
+            let _ = tx.send(UpdateEvent::Downloaded { result });
+        });
+    }
+
+    fn poll_updates(&mut self, ctx: &egui::Context) {
+        while let Ok(event) = self.update_rx.try_recv() {
+            match event {
+                UpdateEvent::Available { info } => {
+                    self.update_busy = false;
+                    self.message = format!("Update v{} is available", info.version);
+                    self.update_info = Some(info);
+                    self.update_message.clear();
+                    self.show_update = true;
+                }
+                UpdateEvent::UpToDate { manual } => {
+                    self.update_busy = false;
+                    if manual {
+                        self.message = format!("MultiPing v{CURRENT_VERSION} is up to date");
+                    }
+                }
+                UpdateEvent::Error { message, manual } => {
+                    self.update_busy = false;
+                    if manual {
+                        self.message = format!("Update check failed: {message}");
+                    }
+                }
+                UpdateEvent::Downloaded { result } => {
+                    self.update_busy = false;
+                    match result {
+                        Ok(path) => match spawn_update_helper(&path) {
+                            Ok(_) => {
+                                self.message = "Restarting to install update...".to_string();
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                            }
+                            Err(e) => {
+                                self.update_message = format!("Could not start updater: {e}");
+                                self.message = self.update_message.clone();
+                            }
+                        },
+                        Err(e) => {
+                            self.update_message = format!("Download failed: {e}");
+                            self.message = self.update_message.clone();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn update_dialog(&mut self, ctx: &egui::Context) {
+        if !self.show_update {
+            return;
+        }
+        let Some(info) = self.update_info.clone() else {
+            return;
+        };
+        let mut open = true;
+        egui::Window::new("Update Available")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.label(format!(
+                    "MultiPing v{} is available (current: v{}).",
+                    info.version, CURRENT_VERSION
+                ));
+                if !info.notes.is_empty() {
+                    let notes: String = info.notes.chars().take(1500).collect();
+                    ui.add_space(4.0);
+                    egui::ScrollArea::vertical().max_height(160.0).show(ui, |ui| {
+                        ui.label(notes);
+                    });
+                }
+                ui.add_space(6.0);
+                if self.update_busy {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Downloading update...");
+                    });
+                } else {
+                    ui.horizontal(|ui| {
+                        if ui.button("Update and Restart").clicked() {
+                            self.start_update_download();
+                        }
+                        if ui.button("Later").clicked() {
+                            self.show_update = false;
+                        }
+                    });
+                }
+                if !self.update_message.is_empty() {
+                    ui.label(&self.update_message);
+                }
+            });
+        self.show_update = open && self.show_update;
+    }
 }
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.drain_results();
+        self.poll_updates(&ctx);
+        if self.update_busy {
+            ctx.request_repaint_after(Duration::from_millis(200));
+        }
 
         // 다크 모드 설정 적용 및 저장
         if self.applied_dark != Some(self.dark_mode) {
@@ -923,7 +1239,12 @@ impl eframe::App for App {
                     }
                 });
                 ui.menu_button("Help", |ui| {
-                    ui.label("PingInfoView - Rust rebuild");
+                    if ui.button("Check for Updates...").clicked() {
+                        self.check_updates();
+                        ui.close();
+                    }
+                    ui.separator();
+                    ui.label(format!("MultiPing v{CURRENT_VERSION} - Rust rebuild"));
                 });
             });
         });
@@ -1048,6 +1369,7 @@ impl eframe::App for App {
         if self.show_options {
             self.dialog(&ctx);
         }
+        self.update_dialog(&ctx);
     }
 }
 
@@ -1147,5 +1469,16 @@ mod tests {
         unsafe { IcmpCloseHandle(icmp) };
         assert!(ok, "loopback ping failed: {status}");
         assert!(ms.is_some());
+    }
+
+    #[test]
+    fn version_comparison_handles_v_prefix_and_missing_parts() {
+        assert!(is_newer_version("v0.1.2", "0.1.1"));
+        assert!(is_newer_version("0.2", "0.1.9"));
+        assert!(is_newer_version("1.0.0", "0.9.9"));
+        assert!(!is_newer_version("v0.1.0", "0.1.0"));
+        assert!(!is_newer_version("0.1.0", "0.1.1"));
+        assert!(!is_newer_version("not-a-version", "0.1.0"));
+        assert_eq!(parse_version("v1.2.3-rc1"), Some((1, 2, 3)));
     }
 }

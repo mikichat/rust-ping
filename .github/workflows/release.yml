@@ -1,0 +1,58 @@
+name: Release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Compute version
+        shell: pwsh
+        run: |
+          $content = Get-Content Cargo.toml -Raw
+          $match = [regex]::Match($content, '(?m)^version\s*=\s*"([^"]+)"')
+          $base = $match.Groups[1].Value
+          $parts = $base.Split('.')
+          if ($parts.Length -lt 2) { throw "Unexpected version: $base" }
+          $version = "$($parts[0]).$($parts[1]).${{ github.run_number }}"
+          $content = [regex]::Replace($content, '(?m)^version\s*=\s*"[^"]+"', "version = `"$version`"", 1)
+          Set-Content -Path Cargo.toml -Value $content -NoNewline -Encoding utf8
+          "VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "Building MultiPing v$version"
+
+      - name: Run tests
+        run: cargo test
+
+      - name: Build release
+        run: cargo build --release
+
+      - name: Package executable
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path dist -Force | Out-Null
+          Copy-Item -Path target/release/pinginfoview.exe -Destination dist/MultiPing.exe
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = "v$env:VERSION"
+          $notes = "Automated build from commit ${{ github.sha }}."
+          gh release view $tag 2>$null | Out-Null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag dist/MultiPing.exe --clobber
+          } else {
+            gh release create $tag dist/MultiPing.exe --title "MultiPing $tag" --notes $notes --target ${{ github.sha }}
+          }
