@@ -1,0 +1,37 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+## 프로젝트
+
+MultiPing — NirSoft PingInfoView를 Rust + eframe/egui로 다시 만든 Windows 전용 멀티 호스트 핑 모니터. 원본 코드는 옮기지 않고 분석한 값·규칙만 사용한다 (`MECHANICS.md`, `mechanics.json`에 원본 함수 주소와 기본값 근거가 있음). 동작을 바꿀 때는 먼저 `MECHANICS.md`의 해당 항목을 확인한다.
+
+## 명령
+
+```powershell
+cargo build                      # 디버그 빌드
+cargo run --release              # 실행
+cargo test                       # 전체 테스트
+cargo test cidr_expands          # 단일 테스트 (이름 일부로 필터)
+cargo run -- --screenshot out.png  # 약 120프레임 뒤 창을 PNG로 저장하고 종료 (포커스 안 뺏음)
+```
+
+Rust 변경 후에는 `cargo test`와 `cargo build`를 둘 다 실행한다 (`AGENTS.md` 규칙). `icmp_ping` 루프백 테스트는 실제 `IcmpSendEcho`를 호출하므로 Windows에서만 통과한다.
+
+## 구조
+
+모든 코드는 `src/main.rs` 한 파일에 있다. 큰 흐름은 다음과 같다.
+
+- **핑 경로**: `App::start_round`가 호스트마다 `Job`을 만들어 스레드 하나에서 `run_round`를 돌린다. `run_round`는 최대 `MAX_CONCURRENT`(100)개 작업 스레드가 공유 큐에서 꺼내 `do_ping`을 실행하고, 결과를 `mpsc` 채널로 보낸다. UI 스레드는 매 프레임 `drain_results`로 채널을 비워 `Stats`와 호스트별 로그(`MAX_LOG_PER_HOST` 상한)를 갱신한다. 라운드는 이전 라운드 종료를 기다리지 않고 간격마다 시작한다.
+- **ICMP/TCP**: `주소:포트` 형식이면 `tcp_ping`(연결 시간), 아니면 `icmp_ping`(`iphlpapi`의 `IcmpCreateFile`/`IcmpSendEcho`, FFI 구조체는 파일 상단 `#[repr(C)]`). ICMP 핸들은 작업 스레드마다 한 번 열고 닫는다.
+- **호스트 입력**: `parse_targets`가 줄 단위 텍스트를 `Target`으로 바꾼다 (설명 칸, CIDR `expand_cidr` 16~32비트, 네트워크/브로드캐스트 주소 건너뛰기 옵션).
+- **UI**: `impl eframe::App for App`의 `ui`가 메뉴·도구줄·호스트 표(`HOST_HEADERS` 18칸)·하단 상세 로그를 그린다. `App::dialog`는 원본과 같은 항목 이름의 Ping Options 창, `update_dialog`는 업데이트 창.
+- **영속 파일**: 실행 파일 옆(`app_path`)에 `pinginfo_hosts.txt`, `pinginfo_settings.txt`(다크 모드), `pinginfo_export_*.csv`(UTF-8 BOM)를 쓴다.
+- **자동 업데이트**: GitHub Releases(`mikichat/rust-ping`)의 최신 릴리스를 `ureq`로 확인해 `MultiPing.exe` 자산(설치 프로그램은 제외)을 받고, 도우미 스크립트로 재시작 시 실행 파일을 교체한다. 결과는 `UpdateEvent` 채널로 UI에 전달한다.
+- **글꼴**: `assets/fonts`의 Pretendard를 바이너리에 내장, 없는 글자는 `C:/Windows/Fonts/malgun.ttf`로 대체.
+
+## 릴리스
+
+- `main`에 푸시하면 `.github/workflows/release.yml`이 테스트, 릴리스 빌드, Inno Setup 설치 프로그램(`installer/MultiPing.iss`) 빌드 후 GitHub Release를 게시한다.
+- 릴리스 버전은 `Cargo.toml`의 `version`이다. 새 릴리스마다 버전을 올린다. 자동 업데이트가 이 버전을 `CURRENT_VERSION`으로 비교한다.
+- 산출물 이름은 `MultiPing.exe`, `MultiPingSetup-v<버전>.exe`. 바이너리 크레이트 이름(`pinginfoview`)과 다르니 워크플로가 복사하며 이름을 바꾼다.
