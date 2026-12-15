@@ -28,25 +28,23 @@ jobs:
           "VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           Write-Host "Building MultiPing v$version"
 
+      # 의존 라이브러리 컴파일 결과(~/.cargo, target/)를 실행 사이에 재사용한다
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+
+      # 테스트도 릴리스 설정으로 돌려 아래 릴리스 빌드와 컴파일 결과를 공유한다
       - name: Run tests
-        run: cargo test
+        run: cargo test --release
 
       - name: Build release
         run: cargo build --release
 
-      - name: Package executable
+      # 단일 실행 파일은 배포하지 않는다. exe는 설치 프로그램 안에만 들어간다
+      - name: Prepare dist
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Path dist -Force | Out-Null
-          Copy-Item -Path target/release/pinginfoview.exe -Destination dist/MultiPing.exe
           Copy-Item -Path assets/fonts/Pretendard-LICENSE.txt -Destination dist/Pretendard-LICENSE.txt
-
-      - name: Write executable checksum
-        shell: pwsh
-        run: |
-          $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath dist/MultiPing.exe).Hash.ToLowerInvariant()
-          Set-Content -LiteralPath dist/MultiPing.exe.sha256 -Value "$hash  MultiPing.exe" -Encoding ascii
-          Write-Host "MultiPing.exe SHA-256: $hash"
 
       - name: Install Inno Setup
         shell: pwsh
@@ -99,13 +97,17 @@ jobs:
           $expected = Join-Path $dist "MultiPingSetup-v$env:VERSION.exe"
           if (-not (Test-Path -LiteralPath $expected)) {
             $produced = Get-ChildItem -Path $dist -Filter '*.exe' -ErrorAction SilentlyContinue |
-              Where-Object { $_.Name -ne 'MultiPing.exe' } |
               Sort-Object LastWriteTime -Descending |
               Select-Object -First 1
             if ($produced) { Move-Item -LiteralPath $produced.FullName -Destination $expected -Force }
           }
           if (-not (Test-Path -LiteralPath $expected)) { throw "Installer output not found: $expected" }
           Write-Host "Installer ready: $expected"
+          # 앱 자동 업데이트가 받은 설치 프로그램을 이 값으로 검증한다
+          $name = Split-Path -Leaf $expected
+          $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $expected).Hash.ToLowerInvariant()
+          Set-Content -LiteralPath "$expected.sha256" -Value "$hash  $name" -Encoding ascii
+          Write-Host "$name SHA-256: $hash"
 
       - name: Publish GitHub Release
         shell: pwsh
@@ -115,9 +117,8 @@ jobs:
           $tag = "v$env:VERSION"
           $notes = "Automated build from commit ${{ github.sha }}."
           $assets = @(
-            'dist/MultiPing.exe',
-            'dist/MultiPing.exe.sha256',
             "dist/MultiPingSetup-v$env:VERSION.exe",
+            "dist/MultiPingSetup-v$env:VERSION.exe.sha256",
             'dist/Pretendard-LICENSE.txt'
           )
           foreach ($asset in $assets) {

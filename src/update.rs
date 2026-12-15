@@ -1,4 +1,4 @@
-// GitHub Releases에서 새 버전을 확인하고 내려받아 교체하는 자동 업데이트 모듈
+// GitHub Releases에서 새 버전 설치 프로그램을 확인·검증하고 조용히 설치하는 자동 업데이트 모듈
 use crate::*;
 use sha2::{Digest, Sha256};
 
@@ -46,12 +46,19 @@ pub(crate) fn http_agent() -> Result<ureq::Agent, String> {
         .build())
 }
 
-// release.yml이 실행 파일 옆에 올리는 SHA-256 체크섬 자산 이름
-pub(crate) const UPDATE_CHECKSUM_ASSET: &str = "MultiPing.exe.sha256";
+// 릴리스에 올라가는 설치 프로그램 이름 (release.yml의 MultiPingSetup-v<버전>.exe와 같아야 한다)
+pub(crate) fn installer_asset_name(version: &str) -> String {
+    format!("MultiPingSetup-v{version}.exe")
+}
 
-// 자동 업데이트는 실행 파일만 받는다. 설치 프로그램(.exe)을 앱으로 덮어쓰지 않도록 이름이 정확히 일치해야 한다
-pub(crate) fn find_update_asset(assets: &[serde_json::Value]) -> Option<&serde_json::Value> {
-    find_asset_named(assets, UPDATE_ASSET)
+// 설치 프로그램 옆에 올라가는 SHA-256 체크섬 자산 이름
+pub(crate) fn checksum_asset_name(version: &str) -> String {
+    format!("{}.sha256", installer_asset_name(version))
+}
+
+// 해당 버전의 설치 프로그램 자산만 고른다. 이름이 정확히 일치해야 한다
+pub(crate) fn find_update_asset<'a>(assets: &'a [serde_json::Value], version: &str) -> Option<&'a serde_json::Value> {
+    find_asset_named(assets, &installer_asset_name(version))
 }
 
 fn find_asset_named<'a>(assets: &'a [serde_json::Value], name: &str) -> Option<&'a serde_json::Value> {
@@ -102,19 +109,21 @@ pub(crate) fn check_update() -> Result<Option<UpdateInfo>, String> {
     if version.is_empty() || !is_newer_version(&version, CURRENT_VERSION) {
         return Ok(None);
     }
+    let installer_name = installer_asset_name(&version);
     let asset = json["assets"]
         .as_array()
-        .and_then(|assets| find_update_asset(assets))
-        .ok_or_else(|| fill(tr("release has no {} asset"), &[&UPDATE_ASSET]))?;
+        .and_then(|assets| find_update_asset(assets, &version))
+        .ok_or_else(|| fill(tr("release has no {} asset"), &[&installer_name]))?;
     let url = asset["browser_download_url"]
         .as_str()
         .ok_or_else(|| tr("release asset has no download URL").to_string())?
         .to_string();
     // 체크섬이 없는 릴리스는 내용을 검증할 수 없으므로 업데이트를 제공하지 않는다
+    let checksum_name = checksum_asset_name(&version);
     let checksum_asset = json["assets"]
         .as_array()
-        .and_then(|assets| find_asset_named(assets, UPDATE_CHECKSUM_ASSET))
-        .ok_or_else(|| fill(tr("release has no {} asset"), &[&UPDATE_CHECKSUM_ASSET]))?;
+        .and_then(|assets| find_asset_named(assets, &checksum_name))
+        .ok_or_else(|| fill(tr("release has no {} asset"), &[&checksum_name]))?;
     let sha256_url = checksum_asset["browser_download_url"]
         .as_str()
         .ok_or_else(|| tr("release asset has no download URL").to_string())?
@@ -125,7 +134,7 @@ pub(crate) fn check_update() -> Result<Option<UpdateInfo>, String> {
 
 pub(crate) fn download_update(info: &UpdateInfo, dest: &std::path::Path) -> Result<(), String> {
     let agent = http_agent()?;
-    // 실행 파일을 받기 전에 기대 체크섬을 먼저 받는다
+    // 설치 프로그램을 받기 전에 기대 체크섬을 먼저 받는다
     let checksum_text = agent
         .get(&info.sha256_url)
         .set("User-Agent", "MultiPing")
@@ -201,16 +210,17 @@ mod tests {
     #[test]
     fn checksum_asset_is_matched_exactly() {
         let assets = vec![
-            serde_json::json!({"name": "MultiPing.exe.sha256"}),
-            serde_json::json!({"name": "MultiPing.exe.sha256.txt"}),
+            serde_json::json!({"name": "MultiPingSetup-v0.2.0.exe.sha256"}),
+            serde_json::json!({"name": "MultiPingSetup-v0.2.0.exe.sha256.txt"}),
         ];
-        assert_eq!(find_asset_named(&assets, UPDATE_CHECKSUM_ASSET).unwrap()["name"], "MultiPing.exe.sha256");
-        assert!(find_update_asset(&assets[..1]).is_none());
+        let name = checksum_asset_name("0.2.0");
+        assert_eq!(find_asset_named(&assets, &name).unwrap()["name"], "MultiPingSetup-v0.2.0.exe.sha256");
+        assert!(find_update_asset(&assets[..1], "0.2.0").is_none());
     }
 }
 
-// 현재 프로세스가 끝난 뒤 새 실행 파일로 교체하고 다시 시작하는 PowerShell 도우미를 띄운다
-pub(crate) fn spawn_update_helper(new_exe: &std::path::Path) -> Result<(), String> {
+// 현재 프로세스가 끝난 뒤 받은 설치 프로그램을 조용히 실행하고, 끝나면 앱을 다시 시작하는 PowerShell 도우미를 띄운다
+pub(crate) fn spawn_update_helper(installer: &std::path::Path) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let script_path = std::env::temp_dir().join(format!("multiping_update_{}.ps1", std::process::id()));
     let script = r#"param([int]$WaitPid, [string]$Target, [string]$Source)
@@ -219,15 +229,9 @@ for ($i = 0; $i -lt 200; $i++) {
     Start-Sleep -Milliseconds 300
 }
 Start-Sleep -Milliseconds 300
-for ($i = 0; $i -lt 30; $i++) {
-    try {
-        [System.IO.File]::Copy($Source, $Target, $true)
-        Remove-Item -LiteralPath $Source -Force -ErrorAction SilentlyContinue
-        break
-    } catch {
-        Start-Sleep -Milliseconds 500
-    }
-}
+# 무음 설치: 이전 설치 폴더를 그대로 쓰고, 끝날 때까지 기다린다
+Start-Process -FilePath $Source -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART' -Wait
+Remove-Item -LiteralPath $Source -Force -ErrorAction SilentlyContinue
 if (Test-Path -LiteralPath $Target) {
     Start-Process -FilePath $Target
 }
@@ -240,7 +244,7 @@ Remove-Item -LiteralPath $MyInvocation.MyCommand.Path -Force -ErrorAction Silent
         .args(["-WaitPid", &std::process::id().to_string(), "-Target"])
         .arg(&exe)
         .arg("-Source")
-        .arg(new_exe);
+        .arg(installer);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;

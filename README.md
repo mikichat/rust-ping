@@ -37,9 +37,10 @@ cargo test
 ## 자동 업데이트
 
 - 앱은 시작할 때 GitHub Releases의 최신 릴리스를 확인하고, 더 새 버전이 있으면 `Update Available` 창을 띄웁니다.
-- `Update and Restart`를 누르면 `MultiPing.exe`를 내려받아 재시작 시 실행 파일을 교체합니다.
+- `Update and Restart`를 누르면 새 버전 설치 프로그램 `MultiPingSetup-v<버전>.exe`를 내려받아 앱을 닫고 무음 설치(`/VERYSILENT`)한 뒤 다시 실행합니다.
 - `Help > Check for Updates...`에서 수동으로 확인할 수도 있습니다.
-- 같은 저장소의 GitHub Releases에 `MultiPing.exe`와 `MultiPing.exe.sha256` 자산이 올라가 있어야 합니다. 받은 파일의 SHA-256이 다르면 설치하지 않습니다.
+- 같은 저장소의 GitHub Releases에 `MultiPingSetup-v<버전>.exe`와 `MultiPingSetup-v<버전>.exe.sha256` 자산이 올라가 있어야 합니다. 받은 파일의 SHA-256이 다르면 설치하지 않습니다.
+- 0.1.6 이하는 예전 방식(`MultiPing.exe` 교체)이라 0.1.7 이후로 자동 업데이트되지 않습니다. 한 번은 새 설치 프로그램을 직접 실행해야 합니다.
 
 ## Windows 설치 및 제거
 
@@ -53,4 +54,5 @@ cargo test
 
 - `main` 브랜치에 푸시하면 GitHub Actions(`.github/workflows/release.yml`)가 `cargo test`와 Windows용 릴리스 빌드를 실행합니다.
 - 릴리스 버전은 `Cargo.toml`의 패키지 버전과 같으며, 새 릴리스를 만들 때마다 버전을 올린 뒤 `main`에 푸시합니다.
-- GitHub Releases에 `MultiPing.exe`, `MultiPing.exe.sha256`, Inno Setup으로 만든 `MultiPingSetup-v<버전>.exe`, `Pretendard-LICENSE.txt`를 게시합니다.
+- GitHub Releases에 Inno Setup으로 만든 `MultiPingSetup-v<버전>.exe`, 그 체크섬 `MultiPingSetup-v<버전>.exe.sha256`, `Pretendard-LICENSE.txt`를 게시합니다. 단일 실행 파일은 배포하지 않습니다.
+- CI는 `Swatinem/rust-cache`로 컴파일 결과를 재사용하고, 테스트를 `cargo test --release`로 돌려 릴리스 빌드와 결과를 공유합니다.

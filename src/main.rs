@@ -35,7 +35,6 @@ pub(crate) const DEFAULT_TTL: u32 = 64;
 pub(crate) const MAX_CONCURRENT: usize = 100;
 pub(crate) const APP_TITLE: &str = "MultiPing";
 pub(crate) const GITHUB_REPO: &str = "mikichat/rust-ping";
-pub(crate) const UPDATE_ASSET: &str = "MultiPing.exe";
 pub(crate) const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub(crate) const HOSTS_FILE: &str = "pinginfo_hosts.txt";
@@ -202,15 +201,15 @@ mod tests {
     }
 
     #[test]
-    fn update_asset_never_selects_the_installer() {
+    fn update_asset_selects_only_the_matching_installer() {
         let assets = vec![
-            serde_json::json!({"name": "MultiPingSetup-v0.1.4.exe"}),
+            serde_json::json!({"name": "MultiPingSetup-v0.1.9.exe"}),
+            serde_json::json!({"name": "MultiPingSetup-v0.2.0.exe.sha256"}),
             serde_json::json!({"name": "Pretendard-LICENSE.txt"}),
-            serde_json::json!({"name": "MultiPing.exe"}),
+            serde_json::json!({"name": "MultiPingSetup-v0.2.0.exe"}),
         ];
-        assert_eq!(find_update_asset(&assets).unwrap()["name"], "MultiPing.exe");
-        let without_app = &assets[..2];
-        assert!(find_update_asset(without_app).is_none());
+        assert_eq!(find_update_asset(&assets, "0.2.0").unwrap()["name"], "MultiPingSetup-v0.2.0.exe");
+        assert!(find_update_asset(&assets[..3], "0.2.0").is_none());
     }
 
     #[test]

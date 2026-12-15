@@ -686,7 +686,7 @@ impl App {
         self.update_message.clear();
         let tx = self.update_tx.clone();
         std::thread::spawn(move || {
-            let dest = std::env::temp_dir().join(format!("MultiPing-{}.update.exe", info.version));
+            let dest = std::env::temp_dir().join(format!("MultiPingSetup-v{}.update.exe", info.version));
             let result = download_update(&info, &dest).map(|_| dest);
             let _ = tx.send(UpdateEvent::Downloaded { result });
         });

@@ -36,7 +36,7 @@ Rust 변경 후에는 `cargo test`와 `cargo build`를 둘 다 실행한다 (`AG
 - **UI**: `impl eframe::App for App`의 `ui`가 메뉴·도구줄·호스트 표(`HOST_HEADERS` 18칸)·하단 상세 로그를 그린다. `App::dialog`는 원본과 같은 항목 이름의 Ping Options 창, `update_dialog`는 업데이트 창.
 - **영속 파일**: 실행 파일 옆(`app_path`)에 `pinginfo_hosts.txt`, `pinginfo_settings.txt`(`key=value`, 옛 `dark`/`light` 한 줄 형식도 읽음), `pinginfo_export_*.csv`, `pinginfo_log_*.csv`(UTF-8 BOM)를 쓴다. 호스트 파일을 읽지 못하면 덮어쓰지 않는다.
 - **아이콘**: `assets/icon/make_icon.py`가 `.ico`/`.png`를 만든다. `build.rs`(winresource, rc.exe 필요)가 exe에 넣고, 창 아이콘은 `main.rs`에서 png를 `include_bytes!`로 쓴다.
-- **자동 업데이트** (릴리스의 `MultiPing.exe.sha256`과 SHA-256이 맞아야 교체, 없으면 업데이트 거부): GitHub Releases(`mikichat/rust-ping`)의 최신 릴리스를 `ureq`로 확인해 `MultiPing.exe` 자산(설치 프로그램은 제외)을 받고, 도우미 스크립트로 재시작 시 실행 파일을 교체한다. 결과는 `UpdateEvent` 채널로 UI에 전달한다.
+- **자동 업데이트**: GitHub Releases(`mikichat/rust-ping`)의 최신 릴리스를 `ureq`로 확인해 `MultiPingSetup-v<버전>.exe`와 `.sha256`을 받는다. SHA-256이 맞아야 하고 없으면 업데이트를 거부한다. 앱이 끝나면 PowerShell 도우미가 설치 프로그램을 `/VERYSILENT`로 실행하고 앱을 다시 띄운다. 결과는 `UpdateEvent` 채널로 UI에 전달한다.
 - **화면 언어**: 모든 화면 문자열은 영문 원문을 `tr()`에 넘기고, 자리 채움 문장은 `fill(tr("... {} ..."), &[..])`로 만든다 (`format!`은 번역된 템플릿을 못 씀). 한글은 `korean()` match 표 한 곳에 있고, 표에 없으면 영문이 그대로 나온다. 언어는 `GetUserDefaultUILanguage` 주 언어 0x12로 판단하며 `MULTIPING_LANG=ko|en`으로 강제할 수 있다. 새 UI 문자열을 추가하면 표에도 넣는다.
 - **글꼴**: `assets/fonts`의 Pretendard를 바이너리에 내장, 없는 글자는 `C:/Windows/Fonts/malgun.ttf`로 대체.
 
@@ -44,4 +44,5 @@ Rust 변경 후에는 `cargo test`와 `cargo build`를 둘 다 실행한다 (`AG
 
 - `main`에 푸시하면 `.github/workflows/release.yml`이 테스트, 릴리스 빌드, Inno Setup 설치 프로그램(`installer/MultiPing.iss`) 빌드 후 GitHub Release를 게시한다.
 - 릴리스 버전은 `Cargo.toml`의 `version`이다. 새 릴리스마다 버전을 올린다. 자동 업데이트가 이 버전을 `CURRENT_VERSION`으로 비교한다.
-- 산출물 이름은 `MultiPing.exe`, `MultiPingSetup-v<버전>.exe`. 바이너리 크레이트 이름(`pinginfoview`)과 다르니 워크플로가 복사하며 이름을 바꾼다.
+- 릴리스 산출물은 `MultiPingSetup-v<버전>.exe`와 `.sha256`뿐이다 (단일 exe는 배포하지 않음). 설치 프로그램이 `target/release/pinginfoview.exe`를 `MultiPing.exe`로 이름을 바꿔 설치한다. 설치 프로그램 이름을 바꾸면 `update.rs`의 `installer_asset_name`도 같이 바꾼다.
+- CI는 `Swatinem/rust-cache`와 `cargo test --release`로 의존 라이브러리 컴파일을 한 번만 한다.
