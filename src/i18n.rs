@@ -1,0 +1,152 @@
+// Windows 표시 언어에 맞춰 화면 문자열을 한글/영문으로 바꾸는 번역 모듈
+use crate::*;
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    pub(crate) fn GetUserDefaultUILanguage() -> u16;
+}
+
+// 화면 언어: Windows 표시 언어가 한국어면 한글, 그 외는 영문.
+// 환경 변수 MULTIPING_LANG=ko 또는 en으로 강제할 수 있다 (확인용).
+pub(crate) fn is_korean() -> bool {
+    static KOREAN: OnceLock<bool> = OnceLock::new();
+    *KOREAN.get_or_init(|| match std::env::var("MULTIPING_LANG").as_deref() {
+        Ok("ko") => true,
+        Ok("en") => false,
+        // SAFETY: 인자 없이 현재 사용자 표시 언어 ID만 읽는 Win32 호출이다.
+        // 하위 10비트가 주 언어 ID이고 0x12가 LANG_KOREAN이다.
+        _ => (unsafe { GetUserDefaultUILanguage() } & 0x3ff) == 0x12,
+    })
+}
+
+// 영문 원문을 현재 화면 언어로 바꾼다. 번역 표에 없으면 원문 그대로.
+pub(crate) fn tr(en: &str) -> &str {
+    if is_korean() { korean(en).unwrap_or(en) } else { en }
+}
+
+// 템플릿의 `{}` 자리를 순서대로 채운다 (번역된 문장은 format!에 쓸 수 없어서).
+pub(crate) fn fill(template: &str, args: &[&dyn std::fmt::Display]) -> String {
+    let mut out = String::new();
+    let mut parts = template.split("{}");
+    out.push_str(parts.next().unwrap_or_default());
+    for (i, part) in parts.enumerate() {
+        if let Some(arg) = args.get(i) {
+            out.push_str(&arg.to_string());
+        }
+        out.push_str(part);
+    }
+    out
+}
+
+pub(crate) fn korean(en: &str) -> Option<&'static str> {
+    Some(match en {
+        // 메뉴와 도구줄
+        "File" => "파일",
+        "Save Pings to CSV" => "핑 결과를 CSV로 저장",
+        "Exit" => "끝내기",
+        "Edit" => "편집",
+        "Reset" => "초기화",
+        "View" => "보기",
+        "Show All Hosts" => "모든 호스트 표시",
+        "Show Only Failed Hosts" => "실패한 호스트만 표시",
+        "Show Only Succeeded Hosts" => "성공한 호스트만 표시",
+        "High Resolution Ping Time" => "고해상도 핑 시간",
+        "Dark Mode" => "다크 모드",
+        "Options" => "옵션",
+        "Ping Options" => "핑 옵션",
+        "Start Pinging" => "핑 시작",
+        "Stop Pinging" => "핑 중지",
+        "Help" => "도움말",
+        "Check for Updates..." => "업데이트 확인...",
+        "MultiPing v{} - Rust rebuild" => "MultiPing v{} - Rust 재구현판",
+        // 호스트 표와 로그 표 머리글 (CSV 머리글에도 쓰임)
+        "Host Name" => "호스트 이름",
+        "IP Address" => "IP 주소",
+        "Reply IP Address" => "응답 IP 주소",
+        "Succeed Count" => "성공 횟수",
+        "Failed Count" => "실패 횟수",
+        "Consecutive Failed Count" => "연속 실패 횟수",
+        "Max Consecutive Failed Count" => "최대 연속 실패 횟수",
+        "% Failed" => "실패율(%)",
+        "Total Sent Pings" => "보낸 핑 수",
+        "Last Ping Status" => "마지막 핑 상태",
+        "Last Ping Time" => "마지막 핑 시간",
+        "Last Ping TTL" => "마지막 핑 TTL",
+        "Average Ping Time" => "평균 핑 시간",
+        "Minimum Ping Time" => "최소 핑 시간",
+        "Maximum Ping Time" => "최대 핑 시간",
+        "Description" => "설명",
+        "Last Succeed On" => "마지막 성공 시각",
+        "Last Failed On" => "마지막 실패 시각",
+        "Sent On" => "보낸 시각",
+        "Ping Time" => "핑 시간",
+        "Ping TTL" => "핑 TTL",
+        "Ping Status" => "핑 상태",
+        // 핑 상태
+        "Success" => "성공",
+        "Destination Net Unreachable" => "대상 네트워크에 연결할 수 없음",
+        "Destination Host Unreachable" => "대상 호스트에 연결할 수 없음",
+        "Destination Protocol Unreachable" => "대상 프로토콜에 연결할 수 없음",
+        "Packet Too Big" => "패킷이 너무 큼",
+        "Request Timeout" => "요청 시간 초과",
+        "TTL Expired In Transit" => "전송 중 TTL 만료",
+        "TTL Expired In Reassemble" => "재조립 중 TTL 만료",
+        "Error {}" => "오류 {}",
+        "Connection Failed" => "연결 실패",
+        "Ping Channel Failed" => "핑 채널 실패",
+        "Bad Host Name" => "잘못된 호스트 이름",
+        // 핑 옵션 창
+        "Addresses list to ping:" => "핑할 주소 목록:",
+        "Use IP-Host Description format" => "IP-호스트 설명 형식 사용",
+        "Start pinging immediately without displaying this dialog-box" => {
+            "이 창을 띄우지 않고 바로 핑 시작"
+        }
+        "Remember addresses list" => "주소 목록 기억",
+        "Ping again every..." => "다시 핑하는 간격...",
+        "seconds" => "초",
+        "Ping Timeout (in ms):" => "핑 제한 시간 (ms):",
+        "Ping Size (in bytes):" => "핑 크기 (바이트):",
+        "When CIDR is specified:" => "CIDR을 지정했을 때:",
+        "Skip the first address" => "첫 주소 건너뛰기",
+        "Skip the last address" => "마지막 주소 건너뛰기",
+        "Resolve host name to IP address on every ping" => "핑할 때마다 호스트 이름을 IP 주소로 변환",
+        "Use IP Options:" => "IP 옵션 사용:",
+        "Time To Live:" => "TTL:",
+        "Don't Fragment" => "조각화 안 함",
+        "Window Title:" => "창 제목:",
+        "Start" => "시작",
+        "Cancel" => "취소",
+        // 상태 줄과 로그
+        "Pinging" => "핑 중",
+        "Stopped" => "중지됨",
+        "Next ping in {} s" => "다음 핑까지 {}초",
+        "{} | {} item(s) | {}" => "{} | 항목 {}개 | {}",
+        "Click a host in the upper list to see its ping log here." => {
+            "위 목록에서 호스트를 누르면 여기에 핑 기록이 나옵니다."
+        }
+        "{}: {} pings logged, showing the latest {}" => "{}: 핑 {}건 기록, 최근 {}건 표시",
+        "{} host(s) applied and saved" => "호스트 {}개 적용 및 저장",
+        "Could not save the list: {}" => "목록을 저장하지 못했습니다: {}",
+        "{} host(s) applied" => "호스트 {}개 적용",
+        "Statistics reset" => "통계를 초기화했습니다",
+        "Saved {}" => "저장함: {}",
+        "Could not save CSV: {}" => "CSV를 저장하지 못했습니다: {}",
+        // 업데이트
+        "Checking for updates..." => "업데이트 확인 중...",
+        "Update v{} is available" => "v{} 업데이트가 있습니다",
+        "MultiPing v{} is up to date" => "MultiPing v{}은(는) 최신 버전입니다",
+        "Update check failed: {}" => "업데이트 확인 실패: {}",
+        "Restarting to install update..." => "업데이트를 설치하려고 다시 시작하는 중...",
+        "Could not start updater: {}" => "업데이트 도우미를 시작하지 못했습니다: {}",
+        "Download failed: {}" => "다운로드 실패: {}",
+        "Update Available" => "업데이트 있음",
+        "MultiPing v{} is available (current: v{})." => "MultiPing v{}을(를) 받을 수 있습니다 (현재: v{}).",
+        "Downloading update..." => "업데이트 내려받는 중...",
+        "Update and Restart" => "업데이트 후 다시 시작",
+        "Later" => "나중에",
+        "release has no {} asset" => "릴리스에 {} 파일이 없습니다",
+        "release asset has no download URL" => "릴리스 파일에 다운로드 주소가 없습니다",
+        "downloaded file is not a Windows executable" => "받은 파일이 Windows 실행 파일이 아닙니다",
+        _ => return None,
+    })
+}

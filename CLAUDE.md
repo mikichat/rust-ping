@@ -10,7 +10,7 @@ MultiPing — NirSoft PingInfoView를 Rust + eframe/egui로 다시 만든 Window
 
 - 메인 세션은 Opus 5.5(`claude-opus-5-5`)로 오케스트레이션한다. 요구사항 해석, 작업 분해, 파일 소유권 배정, 결과 검토와 통합, 최종 `cargo test`/`cargo build` 검증을 맡는다.
 - 독립적인 조사, 구현, 검증은 Haiku 5.5 서브에이전트(Agent 도구 `model: "haiku"`)로 병렬 처리한다.
-- 코드가 `src/main.rs` 한 파일에 몰려 있으므로 이 파일을 쓰는 작업은 서브에이전트 하나만 맡거나 메인 세션이 순차 통합한다. 병렬 서브에이전트는 조사·검증·별도 파일(문서, `installer/`, 워크플로) 위주로 쓴다.
+- 병렬 작업은 모듈 파일 단위로 소유권을 나눈다 (아래 구조 참고). 한 파일은 한 작업자만 쓴다. `Cargo.toml`과 `src/main.rs`는 메인 세션이 맡는다. 작업자는 `isolation: "worktree"`로 따로 작업하고 메인 세션이 브랜치를 합친다.
 - 각 지시에는 목표, 소유 파일, 범위 제외, 완료 조건, 검증 방법을 쓴다. 서브에이전트 결과는 메인 세션이 실제 파일과 빌드로 확인한 뒤 반영한다.
 - `AGENTS.md`의 MiniMax 모델 지정은 다른 에이전트용이다. Claude Code 세션에서는 이 절을 따른다.
 
@@ -28,7 +28,7 @@ Rust 변경 후에는 `cargo test`와 `cargo build`를 둘 다 실행한다 (`AG
 
 ## 구조
 
-모든 코드는 `src/main.rs` 한 파일에 있다. 큰 흐름은 다음과 같다.
+`src/main.rs`는 모듈 선언, 공용 `use`, 상수(`HOST_HEADERS` 등), 글꼴 설정, `main`, 기존 테스트만 둔다. 모듈은 `use crate::*;`로 서로의 `pub(crate)` 항목을 쓴다 (루트에서 `pub(crate) use <모듈>::*`로 다시 내보냄). 모듈: `app`(App, 화면), `net`(핑), `targets`(호스트·CIDR 파싱), `stats`(기록·통계), `settings`(설정·호스트 파일), `update`(자동 업데이트), `i18n`(번역). 큰 흐름은 다음과 같다.
 
 - **핑 경로**: `App::start_round`가 호스트마다 `Job`을 만들어 스레드 하나에서 `run_round`를 돌린다. `run_round`는 최대 `MAX_CONCURRENT`(100)개 작업 스레드가 공유 큐에서 꺼내 `do_ping`을 실행하고, 결과를 `mpsc` 채널로 보낸다. UI 스레드는 매 프레임 `drain_results`로 채널을 비워 `Stats`와 호스트별 로그(`MAX_LOG_PER_HOST` 상한)를 갱신한다. 라운드는 이전 라운드 종료를 기다리지 않고 간격마다 시작한다.
 - **ICMP/TCP**: `주소:포트` 형식이면 `tcp_ping`(연결 시간), 아니면 `icmp_ping`(`iphlpapi`의 `IcmpCreateFile`/`IcmpSendEcho`, FFI 구조체는 파일 상단 `#[repr(C)]`). ICMP 핸들은 작업 스레드마다 한 번 열고 닫는다.
