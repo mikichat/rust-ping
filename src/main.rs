@@ -6,7 +6,7 @@ use std::ffi::c_void;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 // 원본 기본값 (MECHANICS.md 참고)
@@ -81,6 +81,156 @@ unsafe extern "system" {
         reply_size: u32,
         timeout: u32,
     ) -> u32;
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetUserDefaultUILanguage() -> u16;
+}
+
+// 화면 언어: Windows 표시 언어가 한국어면 한글, 그 외는 영문.
+// 환경 변수 MULTIPING_LANG=ko 또는 en으로 강제할 수 있다 (확인용).
+fn is_korean() -> bool {
+    static KOREAN: OnceLock<bool> = OnceLock::new();
+    *KOREAN.get_or_init(|| match std::env::var("MULTIPING_LANG").as_deref() {
+        Ok("ko") => true,
+        Ok("en") => false,
+        // SAFETY: 인자 없이 현재 사용자 표시 언어 ID만 읽는 Win32 호출이다.
+        // 하위 10비트가 주 언어 ID이고 0x12가 LANG_KOREAN이다.
+        _ => (unsafe { GetUserDefaultUILanguage() } & 0x3ff) == 0x12,
+    })
+}
+
+// 영문 원문을 현재 화면 언어로 바꾼다. 번역 표에 없으면 원문 그대로.
+fn tr(en: &str) -> &str {
+    if is_korean() { korean(en).unwrap_or(en) } else { en }
+}
+
+// 템플릿의 `{}` 자리를 순서대로 채운다 (번역된 문장은 format!에 쓸 수 없어서).
+fn fill(template: &str, args: &[&dyn std::fmt::Display]) -> String {
+    let mut out = String::new();
+    let mut parts = template.split("{}");
+    out.push_str(parts.next().unwrap_or_default());
+    for (i, part) in parts.enumerate() {
+        if let Some(arg) = args.get(i) {
+            out.push_str(&arg.to_string());
+        }
+        out.push_str(part);
+    }
+    out
+}
+
+fn korean(en: &str) -> Option<&'static str> {
+    Some(match en {
+        // 메뉴와 도구줄
+        "File" => "파일",
+        "Save Pings to CSV" => "핑 결과를 CSV로 저장",
+        "Exit" => "끝내기",
+        "Edit" => "편집",
+        "Reset" => "초기화",
+        "View" => "보기",
+        "Show All Hosts" => "모든 호스트 표시",
+        "Show Only Failed Hosts" => "실패한 호스트만 표시",
+        "Show Only Succeeded Hosts" => "성공한 호스트만 표시",
+        "High Resolution Ping Time" => "고해상도 핑 시간",
+        "Dark Mode" => "다크 모드",
+        "Options" => "옵션",
+        "Ping Options" => "핑 옵션",
+        "Start Pinging" => "핑 시작",
+        "Stop Pinging" => "핑 중지",
+        "Help" => "도움말",
+        "Check for Updates..." => "업데이트 확인...",
+        "MultiPing v{} - Rust rebuild" => "MultiPing v{} - Rust 재구현판",
+        // 호스트 표와 로그 표 머리글 (CSV 머리글에도 쓰임)
+        "Host Name" => "호스트 이름",
+        "IP Address" => "IP 주소",
+        "Reply IP Address" => "응답 IP 주소",
+        "Succeed Count" => "성공 횟수",
+        "Failed Count" => "실패 횟수",
+        "Consecutive Failed Count" => "연속 실패 횟수",
+        "Max Consecutive Failed Count" => "최대 연속 실패 횟수",
+        "% Failed" => "실패율(%)",
+        "Total Sent Pings" => "보낸 핑 수",
+        "Last Ping Status" => "마지막 핑 상태",
+        "Last Ping Time" => "마지막 핑 시간",
+        "Last Ping TTL" => "마지막 핑 TTL",
+        "Average Ping Time" => "평균 핑 시간",
+        "Minimum Ping Time" => "최소 핑 시간",
+        "Maximum Ping Time" => "최대 핑 시간",
+        "Description" => "설명",
+        "Last Succeed On" => "마지막 성공 시각",
+        "Last Failed On" => "마지막 실패 시각",
+        "Sent On" => "보낸 시각",
+        "Ping Time" => "핑 시간",
+        "Ping TTL" => "핑 TTL",
+        "Ping Status" => "핑 상태",
+        // 핑 상태
+        "Success" => "성공",
+        "Destination Net Unreachable" => "대상 네트워크에 연결할 수 없음",
+        "Destination Host Unreachable" => "대상 호스트에 연결할 수 없음",
+        "Destination Protocol Unreachable" => "대상 프로토콜에 연결할 수 없음",
+        "Packet Too Big" => "패킷이 너무 큼",
+        "Request Timeout" => "요청 시간 초과",
+        "TTL Expired In Transit" => "전송 중 TTL 만료",
+        "TTL Expired In Reassemble" => "재조립 중 TTL 만료",
+        "Error {}" => "오류 {}",
+        "Connection Failed" => "연결 실패",
+        "Ping Channel Failed" => "핑 채널 실패",
+        "Bad Host Name" => "잘못된 호스트 이름",
+        // 핑 옵션 창
+        "Addresses list to ping:" => "핑할 주소 목록:",
+        "Use IP-Host Description format" => "IP-호스트 설명 형식 사용",
+        "Start pinging immediately without displaying this dialog-box" => {
+            "이 창을 띄우지 않고 바로 핑 시작"
+        }
+        "Remember addresses list" => "주소 목록 기억",
+        "Ping again every..." => "다시 핑하는 간격...",
+        "seconds" => "초",
+        "Ping Timeout (in ms):" => "핑 제한 시간 (ms):",
+        "Ping Size (in bytes):" => "핑 크기 (바이트):",
+        "When CIDR is specified:" => "CIDR을 지정했을 때:",
+        "Skip the first address" => "첫 주소 건너뛰기",
+        "Skip the last address" => "마지막 주소 건너뛰기",
+        "Resolve host name to IP address on every ping" => "핑할 때마다 호스트 이름을 IP 주소로 변환",
+        "Use IP Options:" => "IP 옵션 사용:",
+        "Time To Live:" => "TTL:",
+        "Don't Fragment" => "조각화 안 함",
+        "Window Title:" => "창 제목:",
+        "Start" => "시작",
+        "Cancel" => "취소",
+        // 상태 줄과 로그
+        "Pinging" => "핑 중",
+        "Stopped" => "중지됨",
+        "Next ping in {} s" => "다음 핑까지 {}초",
+        "{} | {} item(s) | {}" => "{} | 항목 {}개 | {}",
+        "Click a host in the upper list to see its ping log here." => {
+            "위 목록에서 호스트를 누르면 여기에 핑 기록이 나옵니다."
+        }
+        "{}: {} pings logged, showing the latest {}" => "{}: 핑 {}건 기록, 최근 {}건 표시",
+        "{} host(s) applied and saved" => "호스트 {}개 적용 및 저장",
+        "Could not save the list: {}" => "목록을 저장하지 못했습니다: {}",
+        "{} host(s) applied" => "호스트 {}개 적용",
+        "Statistics reset" => "통계를 초기화했습니다",
+        "Saved {}" => "저장함: {}",
+        "Could not save CSV: {}" => "CSV를 저장하지 못했습니다: {}",
+        // 업데이트
+        "Checking for updates..." => "업데이트 확인 중...",
+        "Update v{} is available" => "v{} 업데이트가 있습니다",
+        "MultiPing v{} is up to date" => "MultiPing v{}은(는) 최신 버전입니다",
+        "Update check failed: {}" => "업데이트 확인 실패: {}",
+        "Restarting to install update..." => "업데이트를 설치하려고 다시 시작하는 중...",
+        "Could not start updater: {}" => "업데이트 도우미를 시작하지 못했습니다: {}",
+        "Download failed: {}" => "다운로드 실패: {}",
+        "Update Available" => "업데이트 있음",
+        "MultiPing v{} is available (current: v{})." => "MultiPing v{}을(를) 받을 수 있습니다 (현재: v{}).",
+        "Downloading update..." => "업데이트 내려받는 중...",
+        "Update and Restart" => "업데이트 후 다시 시작",
+        "Later" => "나중에",
+        "release has no {} asset" => "릴리스에 {} 파일이 없습니다",
+        "release asset has no download URL" => "릴리스 파일에 다운로드 주소가 없습니다",
+        "downloaded file is not a Windows executable" => "받은 파일이 Windows 실행 파일이 아닙니다",
+        _ => return None,
+    })
 }
 
 #[derive(Clone, PartialEq)]
@@ -206,9 +356,9 @@ impl Filter {
 
     fn label(self) -> &'static str {
         match self {
-            Filter::All => "Show All Hosts",
-            Filter::FailedOnly => "Show Only Failed Hosts",
-            Filter::SucceededOnly => "Show Only Succeeded Hosts",
+            Filter::All => tr("Show All Hosts"),
+            Filter::FailedOnly => tr("Show Only Failed Hosts"),
+            Filter::SucceededOnly => tr("Show Only Succeeded Hosts"),
         }
     }
 }
@@ -390,17 +540,18 @@ fn parse_targets(text: &str, use_desc: bool, skip_first: bool, skip_last: bool) 
 }
 
 fn status_text(code: u32) -> String {
-    match code {
-        0 => "Success".to_string(),
-        11002 => "Destination Net Unreachable".to_string(),
-        11003 => "Destination Host Unreachable".to_string(),
-        11004 => "Destination Protocol Unreachable".to_string(),
-        11009 => "Packet Too Big".to_string(),
-        11010 => "Request Timeout".to_string(),
-        11013 => "TTL Expired In Transit".to_string(),
-        11014 => "TTL Expired In Reassemble".to_string(),
-        other => format!("Error {other}"),
-    }
+    let en = match code {
+        0 => "Success",
+        11002 => "Destination Net Unreachable",
+        11003 => "Destination Host Unreachable",
+        11004 => "Destination Protocol Unreachable",
+        11009 => "Packet Too Big",
+        11010 => "Request Timeout",
+        11013 => "TTL Expired In Transit",
+        11014 => "TTL Expired In Reassemble",
+        other => return fill(tr("Error {}"), &[&other]),
+    };
+    tr(en).to_string()
 }
 
 fn resolve(name: &str) -> Option<Ipv4Addr> {
@@ -426,13 +577,13 @@ fn tcp_ping(ip: Ipv4Addr, port: u16, timeout_ms: u32) -> Outcome {
         Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
             (false, None, None, None, status_text(11010))
         }
-        Err(_) => (false, None, None, None, "Connection Failed".to_string()),
+        Err(_) => (false, None, None, None, tr("Connection Failed").to_string()),
     }
 }
 
 fn icmp_ping(ip: Ipv4Addr, icmp: isize, timeout_ms: u32, size: u32, ip_options: Option<(u8, u8)>) -> Outcome {
     if icmp == -1 || icmp == 0 {
-        return (false, None, None, None, "Ping Channel Failed".to_string());
+        return (false, None, None, None, tr("Ping Channel Failed").to_string());
     }
     let size = if size == 0 { DEFAULT_PING_SIZE } else { size.min(65_535) };
     let payload = vec![0x61u8; size as usize];
@@ -490,7 +641,7 @@ fn do_ping(job: &Job, icmp: isize) -> PingResult {
                 ms: None,
                 ttl: None,
                 reply: None,
-                status: "Bad Host Name".to_string(),
+                status: tr("Bad Host Name").to_string(),
             },
         };
     };
@@ -617,10 +768,10 @@ fn check_update() -> Result<Option<UpdateInfo>, String> {
     let asset = json["assets"]
         .as_array()
         .and_then(|assets| find_update_asset(assets))
-        .ok_or_else(|| format!("release has no {UPDATE_ASSET} asset"))?;
+        .ok_or_else(|| fill(tr("release has no {} asset"), &[&UPDATE_ASSET]))?;
     let url = asset["browser_download_url"]
         .as_str()
-        .ok_or_else(|| "release asset has no download URL".to_string())?
+        .ok_or_else(|| tr("release asset has no download URL").to_string())?
         .to_string();
     let notes = json["body"].as_str().unwrap_or_default().trim().to_string();
     Ok(Some(UpdateInfo { version, url, notes }))
@@ -644,7 +795,7 @@ fn download_update(info: &UpdateInfo, dest: &std::path::Path) -> Result<(), Stri
         .map_err(|e| e.to_string())?;
     if &head != b"MZ" {
         let _ = std::fs::remove_file(dest);
-        return Err("downloaded file is not a Windows executable".to_string());
+        return Err(tr("downloaded file is not a Windows executable").to_string());
     }
     Ok(())
 }
@@ -798,11 +949,11 @@ impl App {
         self.rebuild_hosts();
         if self.remember_list {
             self.message = match std::fs::write(app_path(HOSTS_FILE), &self.applied_text) {
-                Ok(_) => format!("{} host(s) applied and saved", self.hosts.len()),
-                Err(e) => format!("Could not save the list: {e}"),
+                Ok(_) => fill(tr("{} host(s) applied and saved"), &[&self.hosts.len()]),
+                Err(e) => fill(tr("Could not save the list: {}"), &[&e]),
             };
         } else {
-            self.message = format!("{} host(s) applied", self.hosts.len());
+            self.message = fill(tr("{} host(s) applied"), &[&self.hosts.len()]);
         }
     }
 
@@ -812,7 +963,7 @@ impl App {
             host.log.clear();
             host.last_ok = None;
         }
-        self.message = "Statistics reset".to_string();
+        self.message = tr("Statistics reset").to_string();
     }
 
     fn start_round(&mut self) {
@@ -858,7 +1009,7 @@ impl App {
     fn save_csv(&mut self) {
         let path = app_path(&format!("pinginfo_export_{}.csv", Local::now().format("%Y%m%d%H%M%S")));
         let mut out = String::from("\u{feff}");
-        out.push_str(&HOST_HEADERS.join(","));
+        out.push_str(&HOST_HEADERS.map(tr).join(","));
         out.push('\n');
         for h in &self.hosts {
             let s = &h.stats;
@@ -884,44 +1035,44 @@ impl App {
             out.push('\n');
         }
         self.message = match std::fs::write(&path, out) {
-            Ok(_) => format!("Saved {}", path.display()),
-            Err(e) => format!("Could not save CSV: {e}"),
+            Ok(_) => fill(tr("Saved {}"), &[&path.display()]),
+            Err(e) => fill(tr("Could not save CSV: {}"), &[&e]),
         };
     }
 
     fn dialog(&mut self, ctx: &egui::Context) {
         let mut action: Option<DialogAction> = None;
         let mut open = self.show_options;
-        egui::Window::new("Ping Options")
+        egui::Window::new(tr("Ping Options"))
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
-                let list_label = ui.label("Addresses list to ping:");
+                let list_label = ui.label(tr("Addresses list to ping:"));
                 ui.add(
                     egui::TextEdit::multiline(&mut self.list_text)
                         .desired_rows(8)
                         .desired_width(f32::INFINITY),
                 )
                 .labelled_by(list_label.id);
-                ui.checkbox(&mut self.use_desc, "Use IP-Host Description format");
+                ui.checkbox(&mut self.use_desc, tr("Use IP-Host Description format"));
                 ui.checkbox(
                     &mut self.start_immediately,
-                    "Start pinging immediately without displaying this dialog-box",
+                    tr("Start pinging immediately without displaying this dialog-box"),
                 );
-                ui.checkbox(&mut self.remember_list, "Remember addresses list");
+                ui.checkbox(&mut self.remember_list, tr("Remember addresses list"));
                 ui.separator();
                 ui.horizontal(|ui| {
-                    ui.checkbox(&mut self.ping_every, "Ping again every...");
+                    ui.checkbox(&mut self.ping_every, tr("Ping again every..."));
                     ui.add_enabled(
                         self.ping_every,
                         egui::DragValue::new(&mut self.interval_secs).range(1..=86_400),
                     );
-                    ui.label("seconds");
+                    ui.label(tr("seconds"));
                 });
                 ui.horizontal(|ui| {
-                    let label = ui.label("Ping Timeout (in ms):");
+                    let label = ui.label(tr("Ping Timeout (in ms):"));
                     // 원본처럼 입력칸에 직접 쓰고, 옆의 목록에서 고를 수도 있다
                     let edit = ui
                         .add(egui::TextEdit::singleline(&mut self.timeout_text).desired_width(70.0))
@@ -945,22 +1096,22 @@ impl App {
                     }
                 });
                 ui.horizontal(|ui| {
-                    let label = ui.label("Ping Size (in bytes):");
+                    let label = ui.label(tr("Ping Size (in bytes):"));
                     ui.add(egui::DragValue::new(&mut self.ping_size).range(0..=65_535))
                         .labelled_by(label.id);
                 });
-                ui.label("When CIDR is specified:");
+                ui.label(tr("When CIDR is specified:"));
                 ui.horizontal(|ui| {
-                    ui.checkbox(&mut self.skip_first, "Skip the first address");
-                    ui.checkbox(&mut self.skip_last, "Skip the last address");
+                    ui.checkbox(&mut self.skip_first, tr("Skip the first address"));
+                    ui.checkbox(&mut self.skip_last, tr("Skip the last address"));
                 });
                 ui.checkbox(
                     &mut self.resolve_every,
-                    "Resolve host name to IP address on every ping",
+                    tr("Resolve host name to IP address on every ping"),
                 );
                 ui.horizontal(|ui| {
-                    ui.checkbox(&mut self.use_ip_options, "Use IP Options:");
-                    let ttl_label = ui.label("Time To Live:");
+                    ui.checkbox(&mut self.use_ip_options, tr("Use IP Options:"));
+                    let ttl_label = ui.label(tr("Time To Live:"));
                     ui.add_enabled(
                         self.use_ip_options,
                         egui::DragValue::new(&mut self.ttl).range(1..=255),
@@ -968,20 +1119,20 @@ impl App {
                     .labelled_by(ttl_label.id);
                     ui.add_enabled(
                         self.use_ip_options,
-                        egui::Checkbox::new(&mut self.dont_fragment, "Don't Fragment"),
+                        egui::Checkbox::new(&mut self.dont_fragment, tr("Don't Fragment")),
                     );
                 });
                 ui.horizontal(|ui| {
-                    let title_label = ui.label("Window Title:");
+                    let title_label = ui.label(tr("Window Title:"));
                     ui.add(egui::TextEdit::singleline(&mut self.window_title).desired_width(260.0))
                         .labelled_by(title_label.id);
                 });
                 ui.separator();
                 ui.horizontal(|ui| {
-                    if ui.button("Start").clicked() {
+                    if ui.button(tr("Start")).clicked() {
                         action = Some(DialogAction::Start);
                     }
-                    if ui.button("Cancel").clicked() {
+                    if ui.button(tr("Cancel")).clicked() {
                         action = Some(DialogAction::Cancel);
                     }
                 });
@@ -1008,7 +1159,7 @@ impl App {
         }
         self.update_busy = true;
         self.update_message.clear();
-        self.message = "Checking for updates...".to_string();
+        self.message = tr("Checking for updates...").to_string();
         let tx = self.update_tx.clone();
         std::thread::spawn(move || {
             let event = match check_update() {
@@ -1042,7 +1193,7 @@ impl App {
             match event {
                 UpdateEvent::Available { info } => {
                     self.update_busy = false;
-                    self.message = format!("Update v{} is available", info.version);
+                    self.message = fill(tr("Update v{} is available"), &[&info.version]);
                     self.update_info = Some(info);
                     self.update_message.clear();
                     self.show_update = true;
@@ -1050,13 +1201,13 @@ impl App {
                 UpdateEvent::UpToDate { manual } => {
                     self.update_busy = false;
                     if manual {
-                        self.message = format!("MultiPing v{CURRENT_VERSION} is up to date");
+                        self.message = fill(tr("MultiPing v{} is up to date"), &[&CURRENT_VERSION]);
                     }
                 }
                 UpdateEvent::Error { message, manual } => {
                     self.update_busy = false;
                     if manual {
-                        self.message = format!("Update check failed: {message}");
+                        self.message = fill(tr("Update check failed: {}"), &[&message]);
                     }
                 }
                 UpdateEvent::Downloaded { result } => {
@@ -1064,16 +1215,16 @@ impl App {
                     match result {
                         Ok(path) => match spawn_update_helper(&path) {
                             Ok(_) => {
-                                self.message = "Restarting to install update...".to_string();
+                                self.message = tr("Restarting to install update...").to_string();
                                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                             }
                             Err(e) => {
-                                self.update_message = format!("Could not start updater: {e}");
+                                self.update_message = fill(tr("Could not start updater: {}"), &[&e]);
                                 self.message = self.update_message.clone();
                             }
                         },
                         Err(e) => {
-                            self.update_message = format!("Download failed: {e}");
+                            self.update_message = fill(tr("Download failed: {}"), &[&e]);
                             self.message = self.update_message.clone();
                         }
                     }
@@ -1090,15 +1241,15 @@ impl App {
             return;
         };
         let mut open = true;
-        egui::Window::new("Update Available")
+        egui::Window::new(tr("Update Available"))
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
-                ui.label(format!(
-                    "MultiPing v{} is available (current: v{}).",
-                    info.version, CURRENT_VERSION
+                ui.label(fill(
+                    tr("MultiPing v{} is available (current: v{})."),
+                    &[&info.version, &CURRENT_VERSION],
                 ));
                 if !info.notes.is_empty() {
                     let notes: String = info.notes.chars().take(1500).collect();
@@ -1111,14 +1262,14 @@ impl App {
                 if self.update_busy {
                     ui.horizontal(|ui| {
                         ui.spinner();
-                        ui.label("Downloading update...");
+                        ui.label(tr("Downloading update..."));
                     });
                 } else {
                     ui.horizontal(|ui| {
-                        if ui.button("Update and Restart").clicked() {
+                        if ui.button(tr("Update and Restart")).clicked() {
                             self.start_update_download();
                         }
-                        if ui.button("Later").clicked() {
+                        if ui.button(tr("Later")).clicked() {
                             self.show_update = false;
                         }
                     });
@@ -1213,65 +1364,65 @@ impl eframe::App for App {
 
         egui::Panel::top("menu").show(ui, |ui| {
             egui::MenuBar::new().ui(ui, |ui| {
-                ui.menu_button("File", |ui| {
-                    if ui.button("Save Pings to CSV").clicked() {
+                ui.menu_button(tr("File"), |ui| {
+                    if ui.button(tr("Save Pings to CSV")).clicked() {
                         self.save_csv();
                         ui.close();
                     }
-                    if ui.button("Exit").clicked() {
+                    if ui.button(tr("Exit")).clicked() {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     }
                 });
-                ui.menu_button("Edit", |ui| {
-                    if ui.button("Reset").clicked() {
+                ui.menu_button(tr("Edit"), |ui| {
+                    if ui.button(tr("Reset")).clicked() {
                         self.reset_stats();
                         ui.close();
                     }
                 });
-                ui.menu_button("View", |ui| {
+                ui.menu_button(tr("View"), |ui| {
                     ui.radio_value(&mut self.filter, Filter::All, Filter::All.label());
                     ui.radio_value(&mut self.filter, Filter::FailedOnly, Filter::FailedOnly.label());
                     ui.radio_value(&mut self.filter, Filter::SucceededOnly, Filter::SucceededOnly.label());
                     ui.separator();
-                    ui.checkbox(&mut self.high_res, "High Resolution Ping Time");
-                    ui.checkbox(&mut self.dark_mode, "Dark Mode");
+                    ui.checkbox(&mut self.high_res, tr("High Resolution Ping Time"));
+                    ui.checkbox(&mut self.dark_mode, tr("Dark Mode"));
                 });
-                ui.menu_button("Options", |ui| {
-                    if ui.button("Ping Options").clicked() {
+                ui.menu_button(tr("Options"), |ui| {
+                    if ui.button(tr("Ping Options")).clicked() {
                         self.show_options = true;
                         ui.close();
                     }
-                    if ui.button("Start Pinging").clicked() {
+                    if ui.button(tr("Start Pinging")).clicked() {
                         self.running = true;
                         self.last_round = None;
                         ui.close();
                     }
-                    if ui.button("Stop Pinging").clicked() {
+                    if ui.button(tr("Stop Pinging")).clicked() {
                         self.running = false;
                         ui.close();
                     }
                 });
-                ui.menu_button("Help", |ui| {
-                    if ui.button("Check for Updates...").clicked() {
+                ui.menu_button(tr("Help"), |ui| {
+                    if ui.button(tr("Check for Updates...")).clicked() {
                         self.check_updates();
                         ui.close();
                     }
                     ui.separator();
-                    ui.label(format!("MultiPing v{CURRENT_VERSION} - Rust rebuild"));
+                    ui.label(fill(tr("MultiPing v{} - Rust rebuild"), &[&CURRENT_VERSION]));
                 });
             });
         });
 
         egui::Panel::top("toolbar").show(ui, |ui| {
             ui.horizontal(|ui| {
-                if ui.button("Ping Options").clicked() {
+                if ui.button(tr("Ping Options")).clicked() {
                     self.show_options = true;
                 }
-                if ui.button("Start Pinging").clicked() {
+                if ui.button(tr("Start Pinging")).clicked() {
                     self.running = true;
                     self.last_round = None;
                 }
-                if ui.button("Stop Pinging").clicked() {
+                if ui.button(tr("Stop Pinging")).clicked() {
                     self.running = false;
                 }
                 ui.separator();
@@ -1283,7 +1434,7 @@ impl eframe::App for App {
                         ui.selectable_value(&mut self.filter, Filter::SucceededOnly, Filter::SucceededOnly.label());
                     });
                 ui.separator();
-                if ui.selectable_label(self.dark_mode, "Dark Mode").clicked() {
+                if ui.selectable_label(self.dark_mode, tr("Dark Mode")).clicked() {
                     self.dark_mode = !self.dark_mode;
                 }
             });
@@ -1291,15 +1442,15 @@ impl eframe::App for App {
 
         egui::Panel::bottom("status").show(ui, |ui| {
             ui.horizontal(|ui| {
-                let state = if self.running { "Pinging" } else { "Stopped" };
+                let state = tr(if self.running { "Pinging" } else { "Stopped" });
                 let next = match (self.running, self.last_round) {
                     (true, Some(t)) if self.ping_every => {
                         let left = (self.interval_secs as i64 - t.elapsed().as_secs() as i64).max(0);
-                        format!("Next ping in {left} s")
+                        fill(tr("Next ping in {} s"), &[&left])
                     }
                     _ => String::new(),
                 };
-                ui.label(format!("{state} | {} item(s) | {next}", self.hosts.len()));
+                ui.label(fill(tr("{} | {} item(s) | {}"), &[&state, &self.hosts.len(), &next]));
                 ui.separator();
                 ui.label(&self.message);
             });
@@ -1307,22 +1458,20 @@ impl eframe::App for App {
 
         egui::Panel::bottom("log").resizable(true).default_size(220.0).show(ui, |ui| {
             let Some(id) = self.selected else {
-                ui.label("Click a host in the upper list to see its ping log here.");
+                ui.label(tr("Click a host in the upper list to see its ping log here."));
                 return;
             };
             let Some(host) = self.hosts.iter().find(|h| h.id == id) else {
                 return;
             };
-            ui.label(format!(
-                "{}: {} pings logged, showing the latest {}",
-                host.target.name,
-                host.log.len(),
-                SHOW_LOG_ROWS.min(host.log.len())
+            ui.label(fill(
+                tr("{}: {} pings logged, showing the latest {}"),
+                &[&host.target.name, &host.log.len(), &SHOW_LOG_ROWS.min(host.log.len())],
             ));
             egui::ScrollArea::vertical().show(ui, |ui| {
                 egui::Grid::new("log_grid").striped(true).num_columns(5).show(ui, |ui| {
                     for title in ["Sent On", "Reply IP Address", "Ping Time", "Ping TTL", "Ping Status"] {
-                        ui.strong(title);
+                        ui.strong(tr(title));
                     }
                     ui.end_row();
                     for r in host.log.iter().rev().take(SHOW_LOG_ROWS) {
@@ -1342,7 +1491,7 @@ impl eframe::App for App {
             egui::ScrollArea::both().show(ui, |ui| {
                 egui::Grid::new("host_grid").striped(true).num_columns(HOST_HEADERS.len()).show(ui, |ui| {
                     for title in HOST_HEADERS {
-                        ui.strong(title);
+                        ui.strong(tr(title));
                     }
                     ui.end_row();
                     for h in self.hosts.iter().filter(|h| self.filter.allows(h.last_ok)) {
@@ -1521,5 +1670,22 @@ mod tests {
         assert_eq!(host_status_color(Some(true)), Some(egui::Color32::from_rgb(0x1E, 0x88, 0xE5)));
         assert_eq!(host_status_color(Some(false)), Some(egui::Color32::from_rgb(0xE5, 0x39, 0x35)));
         assert_eq!(host_status_color(None), None);
+    }
+
+    #[test]
+    fn korean_table_covers_every_header_and_keeps_placeholders() {
+        for h in HOST_HEADERS {
+            assert!(korean(h).is_some(), "번역 없음: {h}");
+        }
+        for en in ["{} | {} item(s) | {}", "MultiPing v{} is available (current: v{}).", "Error {}"] {
+            assert_eq!(korean(en).unwrap().matches("{}").count(), en.matches("{}").count());
+        }
+        assert_eq!(korean("no such text"), None);
+    }
+
+    #[test]
+    fn fill_replaces_placeholders_in_order() {
+        assert_eq!(fill("{} | 항목 {}개 | {}", &[&"핑 중", &3, &""]), "핑 중 | 항목 3개 | ");
+        assert_eq!(fill("no slots", &[&1]), "no slots");
     }
 }

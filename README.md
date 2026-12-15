@@ -10,6 +10,7 @@ Rust + egui(eframe)로 만든 Windows용 멀티 호스트 핑 모니터입니다
 - CIDR(`192.168.0.0/24`, 16~32비트) 입력 지원
 - Ping Options 대화상자 (간격, 제한 시간, 패킷 크기, TTL, Don't Fragment 등)
 - CSV 내보내기
+- 화면 언어 자동 선택: Windows 표시 언어가 한국어면 한글 메뉴, 그 외는 영문 메뉴 (CSV 머리글과 핑 상태 글도 같은 언어). 환경 변수 `MULTIPING_LANG=ko` 또는 `en`으로 강제할 수 있음
 - 다크 모드 (`View > Dark Mode` 또는 도구줄 버튼, 설정은 실행 파일 옆 `pinginfo_settings.txt`에 저장)
 
 ## 빌드 및 실행

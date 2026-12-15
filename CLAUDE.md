@@ -36,6 +36,7 @@ Rust 변경 후에는 `cargo test`와 `cargo build`를 둘 다 실행한다 (`AG
 - **UI**: `impl eframe::App for App`의 `ui`가 메뉴·도구줄·호스트 표(`HOST_HEADERS` 18칸)·하단 상세 로그를 그린다. `App::dialog`는 원본과 같은 항목 이름의 Ping Options 창, `update_dialog`는 업데이트 창.
 - **영속 파일**: 실행 파일 옆(`app_path`)에 `pinginfo_hosts.txt`, `pinginfo_settings.txt`(다크 모드), `pinginfo_export_*.csv`(UTF-8 BOM)를 쓴다.
 - **자동 업데이트**: GitHub Releases(`mikichat/rust-ping`)의 최신 릴리스를 `ureq`로 확인해 `MultiPing.exe` 자산(설치 프로그램은 제외)을 받고, 도우미 스크립트로 재시작 시 실행 파일을 교체한다. 결과는 `UpdateEvent` 채널로 UI에 전달한다.
+- **화면 언어**: 모든 화면 문자열은 영문 원문을 `tr()`에 넘기고, 자리 채움 문장은 `fill(tr("... {} ..."), &[..])`로 만든다 (`format!`은 번역된 템플릿을 못 씀). 한글은 `korean()` match 표 한 곳에 있고, 표에 없으면 영문이 그대로 나온다. 언어는 `GetUserDefaultUILanguage` 주 언어 0x12로 판단하며 `MULTIPING_LANG=ko|en`으로 강제할 수 있다. 새 UI 문자열을 추가하면 표에도 넣는다.
 - **글꼴**: `assets/fonts`의 Pretendard를 바이너리에 내장, 없는 글자는 `C:/Windows/Fonts/malgun.ttf`로 대체.
 
 ## 릴리스
