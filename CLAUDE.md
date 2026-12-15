@@ -6,6 +6,14 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 MultiPing — NirSoft PingInfoView를 Rust + eframe/egui로 다시 만든 Windows 전용 멀티 호스트 핑 모니터. 원본 코드는 옮기지 않고 분석한 값·규칙만 사용한다 (`MECHANICS.md`, `mechanics.json`에 원본 함수 주소와 기본값 근거가 있음). 동작을 바꿀 때는 먼저 `MECHANICS.md`의 해당 항목을 확인한다.
 
+## 작업 방식 (Claude Code)
+
+- 메인 세션은 Opus 5.5(`claude-opus-5-5`)로 오케스트레이션한다. 요구사항 해석, 작업 분해, 파일 소유권 배정, 결과 검토와 통합, 최종 `cargo test`/`cargo build` 검증을 맡는다.
+- 독립적인 조사, 구현, 검증은 Haiku 5.5 서브에이전트(Agent 도구 `model: "haiku"`)로 병렬 처리한다.
+- 코드가 `src/main.rs` 한 파일에 몰려 있으므로 이 파일을 쓰는 작업은 서브에이전트 하나만 맡거나 메인 세션이 순차 통합한다. 병렬 서브에이전트는 조사·검증·별도 파일(문서, `installer/`, 워크플로) 위주로 쓴다.
+- 각 지시에는 목표, 소유 파일, 범위 제외, 완료 조건, 검증 방법을 쓴다. 서브에이전트 결과는 메인 세션이 실제 파일과 빌드로 확인한 뒤 반영한다.
+- `AGENTS.md`의 MiniMax 모델 지정은 다른 에이전트용이다. Claude Code 세션에서는 이 절을 따른다.
+
 ## 명령
 
 ```powershell
