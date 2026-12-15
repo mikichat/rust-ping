@@ -1,4 +1,6 @@
 // 여러 호스트를 주기적으로 핑하고 통계 표와 상세 로그를 보여주는 데스크톱 핑 모니터
+// 릴리스 빌드는 콘솔 창 없이 실행한다 (디버그 빌드는 eprintln 출력을 보려고 콘솔 유지)
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
 mod i18n;
