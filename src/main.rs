@@ -565,10 +565,19 @@ fn is_newer_version(remote: &str, current: &str) -> bool {
     }
 }
 
+// Windows TLS(Schannel)를 쓰는 HTTP 에이전트
+fn http_agent() -> Result<ureq::Agent, String> {
+    let connector = ureq::native_tls::TlsConnector::new().map_err(|e| e.to_string())?;
+    Ok(ureq::AgentBuilder::new()
+        .tls_connector(Arc::new(connector))
+        .build())
+}
+
 // GitHub Releases의 최신 릴리스를 확인하고 더 새 버전이 있으면 다운로드 정보를 돌려준다
 fn check_update() -> Result<Option<UpdateInfo>, String> {
     let url = format!("https://api.github.com/repos/{GITHUB_REPO}/releases/latest");
-    let response = ureq::get(&url)
+    let response = http_agent()?
+        .get(&url)
         .set("User-Agent", "MultiPing")
         .set("Accept", "application/vnd.github+json")
         .call();
@@ -615,7 +624,8 @@ fn check_update() -> Result<Option<UpdateInfo>, String> {
 }
 
 fn download_update(info: &UpdateInfo, dest: &std::path::Path) -> Result<(), String> {
-    let response = ureq::get(&info.url)
+    let response = http_agent()?
+        .get(&info.url)
         .set("User-Agent", "MultiPing")
         .call()
         .map_err(|e| e.to_string())?;
