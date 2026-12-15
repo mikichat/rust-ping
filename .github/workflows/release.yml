@@ -41,6 +41,13 @@ jobs:
           Copy-Item -Path target/release/pinginfoview.exe -Destination dist/MultiPing.exe
           Copy-Item -Path assets/fonts/Pretendard-LICENSE.txt -Destination dist/Pretendard-LICENSE.txt
 
+      - name: Write executable checksum
+        shell: pwsh
+        run: |
+          $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath dist/MultiPing.exe).Hash.ToLowerInvariant()
+          Set-Content -LiteralPath dist/MultiPing.exe.sha256 -Value "$hash  MultiPing.exe" -Encoding ascii
+          Write-Host "MultiPing.exe SHA-256: $hash"
+
       - name: Install Inno Setup
         shell: pwsh
         run: choco install innosetup --yes --no-progress
@@ -109,6 +116,7 @@ jobs:
           $notes = "Automated build from commit ${{ github.sha }}."
           $assets = @(
             'dist/MultiPing.exe',
+            'dist/MultiPing.exe.sha256',
             "dist/MultiPingSetup-v$env:VERSION.exe",
             'dist/Pretendard-LICENSE.txt'
           )
