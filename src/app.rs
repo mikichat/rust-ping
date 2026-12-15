@@ -40,6 +40,22 @@ impl Filter {
     }
 }
 
+// 호스트 표 정렬 상태: 기준 열(HOST_HEADERS 순서, 0부터 시작)과 내림차순 여부. 앱 메모리에만 둔다
+#[derive(PartialEq, Clone, Copy, Debug)]
+pub(crate) struct HostSort {
+    pub(crate) column: usize,
+    pub(crate) descending: bool,
+}
+
+// 정렬 기준 값. 열마다 한 종류만 담으므로 같은 변형끼리만 비교된다
+#[derive(PartialEq, PartialOrd)]
+pub(crate) enum SortValue {
+    Text(String),
+    Number(f64),
+    Ip(Ipv4Addr),
+    Time(DateTime<Local>),
+}
+
 #[derive(PartialEq, Clone, Copy)]
 pub(crate) enum DialogAction {
     Start,
@@ -92,6 +108,8 @@ pub(crate) struct App {
     pub(crate) rx: mpsc::Receiver<PingResult>,
     pub(crate) selected: Option<u64>,
     pub(crate) filter: Filter,
+    // 호스트 표 정렬 (None이면 원래 순서). 설정 파일에는 저장하지 않는다
+    pub(crate) sort: Option<HostSort>,
     pub(crate) message: String,
     pub(crate) dark_mode: bool,
     pub(crate) applied_dark: Option<bool>,
@@ -181,6 +199,87 @@ pub(crate) fn decode_hosts(bytes: Vec<u8>) -> Result<String, String> {
     Ok(text.trim_start_matches('\u{feff}').to_string())
 }
 
+// 헤더를 눌렀을 때의 새 정렬: 다른 열이면 오름차순, 같은 열이면 방향만 뒤집는다
+pub(crate) fn next_sort(current: Option<HostSort>, column: usize) -> HostSort {
+    match current {
+        Some(s) if s.column == column => HostSort { column, descending: !s.descending },
+        _ => HostSort { column, descending: false },
+    }
+}
+
+// 정렬 중인 열의 제목 뒤에 방향을 붙인다 (오름차순 ▲, 내림차순 ▼)
+pub(crate) fn sorted_header_text(title: &str, sort: Option<HostSort>, column: usize) -> String {
+    match sort {
+        Some(s) if s.column == column => format!("{title} {}", if s.descending { "▼" } else { "▲" }),
+        _ => title.to_string(),
+    }
+}
+
+// 호스트 한 개의 열 정렬 값. 값이 없으면 None (빈 값은 항상 맨 뒤로 간다)
+pub(crate) fn host_sort_value(h: &Host, column: usize) -> Option<SortValue> {
+    let s = &h.stats;
+    // 문자열은 대소문자를 무시하고, 빈 문자열은 값이 없는 것으로 본다
+    let text = |t: &str| (!t.is_empty()).then(|| SortValue::Text(t.to_lowercase()));
+    let ms = |v: Option<f32>| v.map(|v| SortValue::Number(v as f64));
+    match column {
+        // HOST_HEADERS 순서
+        0 => text(&h.target.name),
+        1 => h.ip.map(SortValue::Ip),
+        2 => s.last_reply.map(SortValue::Ip),
+        3 => Some(SortValue::Number(s.succeed as f64)),
+        4 => Some(SortValue::Number(s.failed as f64)),
+        5 => Some(SortValue::Number(s.shown_streak as f64)),
+        6 => Some(SortValue::Number(s.max_streak as f64)),
+        // 보낸 핑이 없으면 실패율 칸이 비어 있으므로 값도 없다
+        7 => (s.sent > 0).then(|| SortValue::Number(s.failed as f64 * 100.0 / s.sent as f64)),
+        8 => Some(SortValue::Number(s.sent as f64)),
+        9 => text(&s.last_status),
+        10 => ms(s.last_ms),
+        11 => s.last_ttl.map(|t| SortValue::Number(t as f64)),
+        12 => ms(s.average_ms()),
+        13 => ms(s.min_ms),
+        14 => ms(s.max_ms),
+        15 => text(&h.target.description),
+        16 => s.last_succeed_on.map(SortValue::Time),
+        17 => s.last_failed_on.map(SortValue::Time),
+        _ => None,
+    }
+}
+
+// 두 정렬 값을 비교한다. 빈 값(None)은 방향과 상관없이 항상 뒤, 같은 값이면 Equal
+pub(crate) fn compare_sort_values(
+    a: Option<&SortValue>,
+    b: Option<&SortValue>,
+    descending: bool,
+) -> std::cmp::Ordering {
+    match (a, b) {
+        (None, None) => std::cmp::Ordering::Equal,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (Some(x), Some(y)) => {
+            let ord = x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal);
+            if descending { ord.reverse() } else { ord }
+        }
+    }
+}
+
+// 표시할 호스트의 위치 목록(indices)을 정렬 기준대로 다시 세운다. hosts 자체는 바꾸지 않는다.
+// 안정 정렬이라 값이 같은 호스트는 원래 순서를 유지한다.
+pub(crate) fn sort_host_indices(hosts: &[Host], indices: &mut [usize], sort: Option<HostSort>) {
+    let Some(sort) = sort else {
+        return;
+    };
+    // 정렬 값은 비교마다 새로 만들지 않고 한 번만 만든다 (문자열은 소문자 변환 비용이 있다)
+    let mut keyed: Vec<(Option<SortValue>, usize)> = indices
+        .iter()
+        .map(|&i| (host_sort_value(&hosts[i], sort.column), i))
+        .collect();
+    keyed.sort_by(|a, b| compare_sort_values(a.0.as_ref(), b.0.as_ref(), sort.descending));
+    for (slot, (_, i)) in indices.iter_mut().zip(keyed) {
+        *slot = i;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -248,6 +347,116 @@ mod tests {
         let sent: u32 = app.hosts.iter().map(|h| h.stats.sent).sum();
         assert_eq!(sent as usize, total);
     }
+
+    // 정렬 테스트용 호스트: 이름과 성공 횟수만 채운다
+    fn sortable(id: u64, name: &str, succeed: u32) -> Host {
+        let mut h = host(id, name);
+        h.stats.succeed = succeed;
+        h
+    }
+
+    // 정렬한 결과를 호스트 id 목록으로 돌려준다
+    fn sorted_ids(hosts: &[Host], column: usize, descending: bool) -> Vec<u64> {
+        let mut indices: Vec<usize> = (0..hosts.len()).collect();
+        sort_host_indices(hosts, &mut indices, Some(HostSort { column, descending }));
+        indices.into_iter().map(|i| hosts[i].id).collect()
+    }
+
+    #[test]
+    fn no_sort_keeps_original_order() {
+        let hosts = vec![sortable(1, "b", 9), sortable(2, "a", 1)];
+        let mut indices = vec![0, 1];
+        sort_host_indices(&hosts, &mut indices, None);
+        assert_eq!(indices, vec![0, 1]);
+    }
+
+    #[test]
+    fn numbers_compare_by_value_not_as_text() {
+        // 문자열로 비교하면 "10"이 "2"보다 앞에 온다
+        let hosts = vec![sortable(1, "a", 10), sortable(2, "b", 2), sortable(3, "c", 33)];
+        // 열 3: Succeed Count
+        assert_eq!(sorted_ids(&hosts, 3, false), vec![2, 1, 3]);
+        assert_eq!(sorted_ids(&hosts, 3, true), vec![3, 1, 2]);
+    }
+
+    #[test]
+    fn host_names_compare_case_insensitively() {
+        let hosts = vec![sortable(1, "beta", 0), sortable(2, "Alpha", 0), sortable(3, "gamma", 0)];
+        // 열 0: Host Name
+        assert_eq!(sorted_ids(&hosts, 0, false), vec![2, 1, 3]);
+        assert_eq!(sorted_ids(&hosts, 0, true), vec![3, 1, 2]);
+    }
+
+    #[test]
+    fn empty_ping_time_stays_last_in_both_directions() {
+        let mut a = sortable(1, "a", 0);
+        let mut b = sortable(2, "b", 0);
+        let c = sortable(3, "c", 0);
+        a.stats.last_ms = Some(5.0);
+        b.stats.last_ms = Some(3.0);
+        // c: 핑 시간 없음. 열 10: Last Ping Time
+        let hosts = vec![a, b, c];
+        assert_eq!(sorted_ids(&hosts, 10, false), vec![2, 1, 3]);
+        assert_eq!(sorted_ids(&hosts, 10, true), vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn dates_compare_chronologically_with_empty_last() {
+        let now = Local::now();
+        let mut a = sortable(1, "a", 0);
+        let mut b = sortable(2, "b", 0);
+        let c = sortable(3, "c", 0);
+        a.stats.last_succeed_on = Some(now);
+        b.stats.last_succeed_on = Some(now - chrono::TimeDelta::seconds(60));
+        // c: 성공 기록 없음. 열 16: Last Succeed On
+        let hosts = vec![a, b, c];
+        assert_eq!(sorted_ids(&hosts, 16, false), vec![2, 1, 3]);
+        assert_eq!(sorted_ids(&hosts, 16, true), vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn ip_addresses_compare_numerically_with_empty_last() {
+        let mut a = sortable(1, "a", 0);
+        let mut b = sortable(2, "b", 0);
+        let mut c = sortable(3, "c", 0);
+        let d = sortable(4, "d", 0);
+        a.stats.last_reply = Some(Ipv4Addr::new(10, 0, 0, 2));
+        b.stats.last_reply = Some(Ipv4Addr::new(9, 255, 0, 1));
+        c.stats.last_reply = Some(Ipv4Addr::new(10, 0, 0, 10));
+        // d: 응답 IP 없음. 열 2: Reply IP Address
+        let hosts = vec![a, b, c, d];
+        // 문자열로 비교하면 "10.0.0.10" < "10.0.0.2" < "9.255.0.1"이 된다
+        assert_eq!(sorted_ids(&hosts, 2, false), vec![2, 1, 3, 4]);
+        assert_eq!(sorted_ids(&hosts, 2, true), vec![3, 1, 2, 4]);
+    }
+
+    #[test]
+    fn equal_values_keep_original_order_in_both_directions() {
+        // 원래 순서의 성공 횟수: 2, 1, 2, 1
+        let hosts = vec![sortable(1, "a", 2), sortable(2, "b", 1), sortable(3, "c", 2), sortable(4, "d", 1)];
+        assert_eq!(sorted_ids(&hosts, 3, false), vec![2, 4, 1, 3]);
+        assert_eq!(sorted_ids(&hosts, 3, true), vec![1, 3, 2, 4]);
+    }
+
+    #[test]
+    fn header_click_sorts_ascending_then_toggles_direction() {
+        let first = next_sort(None, 4);
+        assert_eq!(first, HostSort { column: 4, descending: false });
+        let second = next_sort(Some(first), 4);
+        assert_eq!(second, HostSort { column: 4, descending: true });
+        let other = next_sort(Some(second), 0);
+        assert_eq!(other, HostSort { column: 0, descending: false });
+    }
+
+    #[test]
+    fn sorted_header_shows_direction_arrow_on_active_column_only() {
+        let asc = Some(HostSort { column: 0, descending: false });
+        let desc = Some(HostSort { column: 0, descending: true });
+        assert_eq!(sorted_header_text("Host Name", asc, 0), "Host Name ▲");
+        assert_eq!(sorted_header_text("Host Name", desc, 0), "Host Name ▼");
+        assert_eq!(sorted_header_text("IP Address", asc, 1), "IP Address");
+        assert_eq!(sorted_header_text("Host Name", None, 0), "Host Name");
+    }
 }
 
 impl App {
@@ -295,6 +504,7 @@ impl App {
             rx,
             selected: None,
             filter: Filter::All,
+            sort: None,
             message,
             dark_mode: saved.dark_mode,
             applied_dark: None,
@@ -893,6 +1103,14 @@ impl eframe::App for App {
                     ui.radio_value(&mut self.filter, Filter::FailedOnly, Filter::FailedOnly.label());
                     ui.radio_value(&mut self.filter, Filter::SucceededOnly, Filter::SucceededOnly.label());
                     ui.separator();
+                    if ui
+                        .add_enabled(self.sort.is_some(), egui::Button::new(tr("Original Order")))
+                        .clicked()
+                    {
+                        self.sort = None;
+                        ui.close();
+                    }
+                    ui.separator();
                     ui.checkbox(&mut self.high_res, tr("High Resolution Ping Time"));
                     ui.checkbox(&mut self.dark_mode, tr("Dark Mode"));
                 });
@@ -1007,9 +1225,14 @@ impl eframe::App for App {
         });
 
         egui::CentralPanel::default().show(ui, |ui| {
-            let shown: Vec<&Host> = self.hosts.iter().filter(|h| self.filter.allows(h.last_ok)).collect();
+            // 필터를 거친 호스트의 위치 목록을 만들고 정렬 기준대로 다시 세운다 (self.hosts 순서는 그대로 둔다)
+            let mut shown: Vec<usize> = (0..self.hosts.len())
+                .filter(|&i| self.filter.allows(self.hosts[i].last_ok))
+                .collect();
+            sort_host_indices(&self.hosts, &mut shown, self.sort);
             let row_height = ui.text_style_height(&egui::TextStyle::Body) + 4.0;
             let mut clicked: Option<u64> = None;
+            let mut header_clicked: Option<usize> = None;
             // 표는 세로 스크롤만 가지므로, 넘치는 열은 바깥 가로 스크롤로 본다
             egui::ScrollArea::horizontal().auto_shrink([false, false]).show(ui, |ui| {
                 let mut table = TableBuilder::new(ui)
@@ -1021,16 +1244,22 @@ impl eframe::App for App {
                 }
                 table
                     .header(row_height, |mut header| {
-                        for title in HOST_HEADERS {
+                        for (column, title) in HOST_HEADERS.into_iter().enumerate() {
                             header.col(|ui| {
-                                ui.strong(tr(title));
+                                // 제목을 누르면 정렬한다 (열 너비 조절은 칸 가장자리 드래그로 그대로 된다)
+                                let text = sorted_header_text(tr(title), self.sort, column);
+                                let label = egui::Label::new(egui::RichText::new(text).strong())
+                                    .sense(egui::Sense::click());
+                                if ui.add(label).clicked() {
+                                    header_clicked = Some(column);
+                                }
                             });
                         }
                     })
                     .body(|body| {
                         // 화면에 보이는 줄만 그린다
                         body.rows(row_height, shown.len(), |mut row| {
-                            let h = shown[row.index()];
+                            let h = &self.hosts[shown[row.index()]];
                             row.set_selected(self.selected == Some(h.id));
                             row.col(|ui| {
                                 ui.horizontal(|ui| {
@@ -1081,6 +1310,9 @@ impl eframe::App for App {
                         });
                     });
             });
+            if let Some(column) = header_clicked {
+                self.sort = Some(next_sort(self.sort, column));
+            }
             if let Some(id) = clicked {
                 self.selected = Some(id);
             }
