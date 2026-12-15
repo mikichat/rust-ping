@@ -56,6 +56,97 @@ pub(crate) enum SortValue {
     Time(DateTime<Local>),
 }
 
+// 도구줄 버튼 앞에 그리는 아이콘 종류
+#[derive(Clone, Copy)]
+pub(crate) enum ToolIcon {
+    Options,
+    Start,
+    Stop,
+}
+
+// 아이콘을 글꼴이 아니라 도형으로 그린다 (글꼴에 없는 기호로 깨지는 일이 없도록)
+fn paint_tool_icon(painter: &egui::Painter, rect: egui::Rect, icon: ToolIcon, text_color: egui::Color32, bg: egui::Color32, enabled: bool) {
+    let dim = |c: egui::Color32| if enabled { c } else { c.gamma_multiply(0.35) };
+    let c = rect.center();
+    let r = rect.width() * 0.5;
+    match icon {
+        ToolIcon::Options => {
+            // 톱니바퀴: 이 8개 + 바깥 원 + 가운데 구멍
+            let color = dim(text_color);
+            for i in 0..8 {
+                let a = i as f32 * std::f32::consts::TAU / 8.0;
+                let dir = egui::vec2(a.cos(), a.sin());
+                painter.line_segment([c + dir * r * 0.55, c + dir * r * 0.98], egui::Stroke::new(r * 0.32, color));
+            }
+            painter.circle_filled(c, r * 0.62, color);
+            painter.circle_filled(c, r * 0.26, bg);
+        }
+        ToolIcon::Start => {
+            let color = dim(egui::Color32::from_rgb(0x2E, 0xA0, 0x43));
+            let points = vec![
+                egui::pos2(c.x - r * 0.55, c.y - r * 0.8),
+                egui::pos2(c.x + r * 0.8, c.y),
+                egui::pos2(c.x - r * 0.55, c.y + r * 0.8),
+            ];
+            painter.add(egui::Shape::convex_polygon(points, color, egui::Stroke::NONE));
+        }
+        ToolIcon::Stop => {
+            let color = dim(egui::Color32::from_rgb(0xE5, 0x39, 0x35));
+            painter.rect_filled(egui::Rect::from_center_size(c, egui::vec2(r * 1.4, r * 1.4)), r * 0.2, color);
+        }
+    }
+}
+
+// 아이콘 + 글자 도구줄 버튼. enabled가 false면 눌러도 반응하지 않고 흐리게 보인다
+pub(crate) fn tool_button(ui: &mut egui::Ui, icon: ToolIcon, label: &str, enabled: bool) -> egui::Response {
+    let icon_size = 14.0;
+    let gap = 6.0;
+    let pad = ui.spacing().button_padding;
+    let galley = egui::WidgetText::from(label).into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::TextStyle::Button);
+    let size = egui::vec2(
+        pad.x * 2.0 + icon_size + gap + galley.size().x,
+        galley.size().y.max(icon_size) + pad.y * 2.0,
+    );
+    let sense = if enabled { egui::Sense::click() } else { egui::Sense::hover() };
+    let (rect, response) = ui.allocate_exact_size(size, sense);
+    if ui.is_rect_visible(rect) {
+        let visuals = if enabled { *ui.style().interact(&response) } else { ui.style().visuals.widgets.inactive };
+        ui.painter().rect(rect.expand(visuals.expansion), visuals.corner_radius, visuals.weak_bg_fill, visuals.bg_stroke, egui::StrokeKind::Inside);
+        let icon_rect = egui::Rect::from_min_size(
+            egui::pos2(rect.left() + pad.x, rect.center().y - icon_size / 2.0),
+            egui::vec2(icon_size, icon_size),
+        );
+        let text_color = if enabled { visuals.text_color() } else { ui.style().visuals.weak_text_color() };
+        paint_tool_icon(ui.painter(), icon_rect, icon, visuals.text_color(), visuals.weak_bg_fill, enabled);
+        ui.painter().galley(
+            egui::pos2(icon_rect.right() + gap, rect.center().y - galley.size().y / 2.0),
+            galley,
+            text_color,
+        );
+    }
+    response
+}
+
+// 켜짐/꺼짐 슬라이드 스위치 (egui 예제의 toggle_switch와 같은 방식). 누르면 값이 바뀌고 손잡이가 미끄러진다
+pub(crate) fn toggle_switch(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
+    let size = ui.spacing().interact_size.y * egui::vec2(2.0, 1.0);
+    let (rect, mut response) = ui.allocate_exact_size(size, egui::Sense::click());
+    if response.clicked() {
+        *on = !*on;
+        response.mark_changed();
+    }
+    if ui.is_rect_visible(rect) {
+        let how_on = ui.ctx().animate_bool_responsive(response.id, *on);
+        let visuals = ui.style().interact_selectable(&response, *on);
+        let rect = rect.expand(visuals.expansion);
+        let radius = 0.5 * rect.height();
+        ui.painter().rect(rect, radius, visuals.bg_fill, visuals.bg_stroke, egui::StrokeKind::Inside);
+        let x = egui::lerp((rect.left() + radius)..=(rect.right() - radius), how_on);
+        ui.painter().circle(egui::pos2(x, rect.center().y), 0.75 * radius, visuals.bg_fill, visuals.fg_stroke);
+    }
+    response
+}
+
 #[derive(PartialEq, Clone, Copy)]
 pub(crate) enum DialogAction {
     Start,
@@ -1243,13 +1334,14 @@ impl eframe::App for App {
 
         egui::Panel::top("toolbar").show(ui, |ui| {
             ui.horizontal(|ui| {
-                if ui.button(tr("Ping Options")).clicked() {
+                if tool_button(ui, ToolIcon::Options, tr("Ping Options"), true).clicked() {
                     self.show_options = true;
                 }
-                if ui.button(tr("Start Pinging")).clicked() {
+                // 핑 중에는 시작을, 멈춘 상태에서는 중지를 흐리게 보여 지금 상태를 알 수 있게 한다
+                if tool_button(ui, ToolIcon::Start, tr("Start Pinging"), !self.running).clicked() {
                     self.start_pinging();
                 }
-                if ui.button(tr("Stop Pinging")).clicked() {
+                if tool_button(ui, ToolIcon::Stop, tr("Stop Pinging"), self.running).clicked() {
                     self.running = false;
                 }
                 ui.separator();
@@ -1261,9 +1353,10 @@ impl eframe::App for App {
                         ui.selectable_value(&mut self.filter, Filter::SucceededOnly, Filter::SucceededOnly.label());
                     });
                 ui.separator();
-                if ui.selectable_label(self.dark_mode, tr("Dark Mode")).clicked() {
+                if ui.add(egui::Label::new(tr("Dark Mode")).sense(egui::Sense::click())).clicked() {
                     self.dark_mode = !self.dark_mode;
                 }
+                toggle_switch(ui, &mut self.dark_mode);
             });
         });
 
