@@ -37,6 +37,9 @@ PrivilegesRequired=lowest
 ; x64 Windows만 허용하고 64비트 설치 모드로 설치한다.
 ArchitecturesAllowed=x64os
 ArchitecturesInstallIn64BitMode=x64os
+; 설치 화면 언어: Windows 표시 언어가 한국어면 한국어, 그 외는 영어. 언어 선택 창은 띄우지 않는다.
+ShowLanguageDialog=no
+LanguageDetectionMethod=uilanguage
 ; 설치 중 실행 중인 MultiPing을 닫고(재시작 관리자), 설치 뒤 자동 재기동하지 않는다.
 CloseApplications=yes
 RestartApplications=no
@@ -45,6 +48,16 @@ UninstallDisplayName={#MyAppName}
 UninstallDisplayIcon={app}\{#MyAppExeName}
 ; 설치 프로그램(MultiPingSetup) 자체 아이콘. 경로는 이 스크립트 위치 기준 상대 경로다.
 SetupIconFile=..\assets\icon\multiping.ico
+
+[Languages]
+Name: "english"; MessagesFile: "compiler:Default.isl"
+Name: "korean"; MessagesFile: "compiler:Languages\Korean.isl"
+
+[CustomMessages]
+english.CloseFailedInstall=Could not close the running MultiPing. Close the app and run setup again.
+korean.CloseFailedInstall=실행 중인 MultiPing을 종료하지 못했습니다. 앱을 닫은 뒤 다시 실행해 주세요.
+english.CloseFailedUninstall=Could not close the running MultiPing. Close the app and uninstall again.
+korean.CloseFailedUninstall=실행 중인 MultiPing을 종료하지 못했습니다. 앱을 닫은 뒤 다시 제거해 주세요.
 
 [Files]
 Source: "{#SourceExe}"; DestDir: "{app}"; DestName: "{#MyAppExeName}"; Flags: ignoreversion
@@ -81,7 +94,7 @@ function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
   Result := '';
   if not CloseMultiPing then
-    Result := '실행 중인 MultiPing을 종료하지 못했습니다. 앱을 닫은 뒤 다시 실행해 주세요.';
+    Result := CustomMessage('CloseFailedInstall');
 end;
 
 { 제거 중에도 실행 파일이 잠기지 않도록 MultiPing을 먼저 종료한다. }
@@ -89,7 +102,6 @@ function InitializeUninstall: Boolean;
 begin
   Result := CloseMultiPing;
   if not Result then
-    MsgBox('실행 중인 MultiPing을 종료하지 못했습니다. 앱을 닫은 뒤 다시 제거해 주세요.',
-           mbError, MB_OK);
+    MsgBox(CustomMessage('CloseFailedUninstall'), mbError, MB_OK);
 end;
 
