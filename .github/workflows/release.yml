@@ -22,12 +22,9 @@ jobs:
         run: |
           $content = Get-Content Cargo.toml -Raw
           $match = [regex]::Match($content, '(?m)^version\s*=\s*"([^"]+)"')
-          $base = $match.Groups[1].Value
-          $parts = $base.Split('.')
-          if ($parts.Length -lt 2) { throw "Unexpected version: $base" }
-          $version = "$($parts[0]).$($parts[1]).${{ github.run_number }}"
-          $content = [regex]::Replace($content, '(?m)^version\s*=\s*"[^"]+"', "version = `"$version`"", 1)
-          Set-Content -Path Cargo.toml -Value $content -NoNewline -Encoding utf8
+          if (-not $match.Success) { throw 'Could not find package version in Cargo.toml' }
+          $version = $match.Groups[1].Value.Trim()
+          if ($version -notmatch '^\d+\.\d+\.\d+$') { throw "Unexpected version: $version" }
           "VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           Write-Host "Building MultiPing v$version"
 
@@ -42,6 +39,66 @@ jobs:
         run: |
           New-Item -ItemType Directory -Path dist -Force | Out-Null
           Copy-Item -Path target/release/pinginfoview.exe -Destination dist/MultiPing.exe
+          Copy-Item -Path assets/fonts/Pretendard-LICENSE.txt -Destination dist/Pretendard-LICENSE.txt
+
+      - name: Install Inno Setup
+        shell: pwsh
+        run: choco install innosetup --yes --no-progress
+
+      - name: Build installer
+        shell: pwsh
+        run: |
+          $root = (Get-Location).Path
+          $dist = Join-Path $root 'dist'
+          $iss = Join-Path $root 'installer\MultiPing.iss'
+          if (-not (Test-Path -LiteralPath $iss)) { throw "Missing Inno Setup script: $iss" }
+          $roots = @()
+          foreach ($value in @($env:ProgramFiles, ${env:ProgramFiles(x86)}, ${env:ProgramW6432}, $env:LOCALAPPDATA)) {
+            if ($value -and ($roots -notcontains $value)) { $roots += $value }
+          }
+          $candidates = @()
+          foreach ($base in $roots) {
+            foreach ($folder in @('Inno Setup 6', 'Inno Setup 5')) {
+              $candidates += (Join-Path $base "$folder\ISCC.exe")
+            }
+          }
+          if ($env:ChocolateyInstall) {
+            $candidates += (Join-Path $env:ChocolateyInstall 'lib\innosetup\tools\ISCC.exe')
+            $candidates += (Join-Path $env:ChocolateyInstall 'lib\innosetup\tools\Inno Setup 6\ISCC.exe')
+          }
+          $iscc = $null
+          foreach ($candidate in $candidates) {
+            if (Test-Path -LiteralPath $candidate) { $iscc = $candidate; break }
+          }
+          if (-not $iscc) {
+            foreach ($base in $roots) {
+              $folder = Get-ChildItem -Path $base -Directory -Filter 'Inno Setup*' -ErrorAction SilentlyContinue |
+                Where-Object { Test-Path -LiteralPath (Join-Path $_.FullName 'ISCC.exe') } |
+                Select-Object -First 1
+              if ($folder) { $iscc = Join-Path $folder.FullName 'ISCC.exe'; break }
+            }
+          }
+          if (-not $iscc) { throw 'ISCC.exe not found after installing Inno Setup' }
+          Write-Host "Using ISCC: $iscc"
+          $isccArgs = @(
+            "/DMyAppVersion=$env:VERSION",
+            "/DSourceExe=$(Join-Path $root 'target\release\pinginfoview.exe')",
+            "/DSourceLicense=$(Join-Path $root 'assets\fonts\Pretendard-LICENSE.txt')",
+            "/DOutputDir=$dist",
+            $iss
+          )
+          & $iscc @isccArgs
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
+          $expected = Join-Path $dist "MultiPingSetup-v$env:VERSION.exe"
+          if (-not (Test-Path -LiteralPath $expected)) {
+            $produced = Get-ChildItem -Path $dist -Filter '*.exe' -ErrorAction SilentlyContinue |
+              Where-Object { $_.Name -ne 'MultiPing.exe' } |
+              Sort-Object LastWriteTime -Descending |
+              Select-Object -First 1
+            if ($produced) { Move-Item -LiteralPath $produced.FullName -Destination $expected -Force }
+          }
+          if (-not (Test-Path -LiteralPath $expected)) { throw "Installer output not found: $expected" }
+          Write-Host "Installer ready: $expected"
 
       - name: Publish GitHub Release
         shell: pwsh
@@ -50,9 +107,17 @@ jobs:
         run: |
           $tag = "v$env:VERSION"
           $notes = "Automated build from commit ${{ github.sha }}."
+          $assets = @(
+            'dist/MultiPing.exe',
+            "dist/MultiPingSetup-v$env:VERSION.exe",
+            'dist/Pretendard-LICENSE.txt'
+          )
+          foreach ($asset in $assets) {
+            if (-not (Test-Path -LiteralPath $asset)) { throw "Missing release asset: $asset" }
+          }
           gh release view $tag 2>$null | Out-Null
           if ($LASTEXITCODE -eq 0) {
-            gh release upload $tag dist/MultiPing.exe --clobber
+            gh release upload $tag @assets --clobber
           } else {
-            gh release create $tag dist/MultiPing.exe --title "MultiPing $tag" --notes $notes --target ${{ github.sha }}
+            gh release create $tag @assets --title "MultiPing $tag" --notes $notes --target ${{ github.sha }}
           }

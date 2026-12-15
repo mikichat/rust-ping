@@ -37,8 +37,16 @@ cargo test
 - `Help > Check for Updates...`에서 수동으로 확인할 수도 있습니다.
 - 같은 저장소의 GitHub Releases에 `MultiPing.exe` 자산이 올라가 있어야 합니다.
 
+## Windows 설치 및 제거
+
+- GitHub Releases의 `MultiPingSetup-v<버전>.exe`를 실행해 설치합니다.
+- 기본 설치는 관리자 권한이 필요 없는 사용자별 설치이며, 시작 메뉴 바로 가기를 만듭니다. 바탕 화면 바로 가기는 설치 중 선택할 수 있습니다.
+- Windows의 `설정 > 앱 > 설치된 앱` 또는 설치 폴더의 제거 프로그램으로 제거할 수 있습니다.
+- 제거해도 호스트 목록, 다크 모드 설정, CSV 내보내기 파일은 보존됩니다.
+- 설치된 앱도 기존 자동 업데이트를 사용할 수 있습니다.
+
 ## 릴리스 자동화
 
-- `main` 브랜치에 푸시하면 GitHub Actions(`.github/workflows/release.yml`)가 Windows용 릴리스를 빌드합니다.
-- `cargo test`는 워크플로에 포함되어 있지 않으므로, 필요하면 로컬에서 먼저 실행하세요.
-- 빌드 버전은 `Cargo.toml`의 major.minor에 실행 번호를 붙인 `v<major>.<minor>.<run_number>`로 정해지며, GitHub Releases에 `MultiPing.exe`로 게시됩니다.
+- `main` 브랜치에 푸시하면 GitHub Actions(`.github/workflows/release.yml`)가 `cargo test`와 Windows용 릴리스 빌드를 실행합니다.
+- 릴리스 버전은 `Cargo.toml`의 패키지 버전과 같으며, 새 릴리스를 만들 때마다 버전을 올린 뒤 `main`에 푸시합니다.
+- GitHub Releases에 `MultiPing.exe`, Inno Setup으로 만든 `MultiPingSetup-v<버전>.exe`, `Pretendard-LICENSE.txt`를 게시합니다.

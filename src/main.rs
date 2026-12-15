@@ -582,6 +582,13 @@ fn http_agent() -> Result<ureq::Agent, String> {
         .build())
 }
 
+// 자동 업데이트는 실행 파일만 받는다. 설치 프로그램(.exe)을 앱으로 덮어쓰지 않도록 이름이 정확히 일치해야 한다
+fn find_update_asset(assets: &[serde_json::Value]) -> Option<&serde_json::Value> {
+    assets
+        .iter()
+        .find(|asset| asset["name"].as_str().is_some_and(|name| name.eq_ignore_ascii_case(UPDATE_ASSET)))
+}
+
 // GitHub Releases의 최신 릴리스를 확인하고 더 새 버전이 있으면 다운로드 정보를 돌려준다
 fn check_update() -> Result<Option<UpdateInfo>, String> {
     let url = format!("https://api.github.com/repos/{GITHUB_REPO}/releases/latest");
@@ -607,23 +614,10 @@ fn check_update() -> Result<Option<UpdateInfo>, String> {
     if version.is_empty() || !is_newer_version(&version, CURRENT_VERSION) {
         return Ok(None);
     }
-    let assets = json["assets"].as_array();
-    let asset = assets
-        .and_then(|assets| {
-            assets
-                .iter()
-                .find(|a| a["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(UPDATE_ASSET)))
-        })
-        .or_else(|| {
-            assets.and_then(|assets| {
-                assets.iter().find(|a| {
-                    a["name"]
-                        .as_str()
-                        .is_some_and(|n| n.to_ascii_lowercase().ends_with(".exe"))
-                })
-            })
-        })
-        .ok_or_else(|| "release has no executable asset".to_string())?;
+    let asset = json["assets"]
+        .as_array()
+        .and_then(|assets| find_update_asset(assets))
+        .ok_or_else(|| format!("release has no {UPDATE_ASSET} asset"))?;
     let url = asset["browser_download_url"]
         .as_str()
         .ok_or_else(|| "release asset has no download URL".to_string())?
@@ -1508,6 +1502,18 @@ mod tests {
         assert!(!is_newer_version("0.1.0", "0.1.1"));
         assert!(!is_newer_version("not-a-version", "0.1.0"));
         assert_eq!(parse_version("v1.2.3-rc1"), Some((1, 2, 3)));
+    }
+
+    #[test]
+    fn update_asset_never_selects_the_installer() {
+        let assets = vec![
+            serde_json::json!({"name": "MultiPingSetup-v0.1.4.exe"}),
+            serde_json::json!({"name": "Pretendard-LICENSE.txt"}),
+            serde_json::json!({"name": "MultiPing.exe"}),
+        ];
+        assert_eq!(find_update_asset(&assets).unwrap()["name"], "MultiPing.exe");
+        let without_app = &assets[..2];
+        assert!(find_update_asset(without_app).is_none());
     }
 
     #[test]
