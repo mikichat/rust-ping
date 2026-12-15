@@ -223,7 +223,11 @@ pub(crate) fn host_sort_value(h: &Host, column: usize) -> Option<SortValue> {
     let ms = |v: Option<f32>| v.map(|v| SortValue::Number(v as f64));
     match column {
         // HOST_HEADERS 순서
-        0 => text(&h.target.name),
+        // 호스트 이름이 IPv4 주소면 주소 순서로 비교한다 (8.8.8.8 < 10.0.0.1). 이름은 주소보다 앞에 온다
+        0 => match h.target.name.parse::<Ipv4Addr>() {
+            Ok(ip) => Some(SortValue::Ip(ip)),
+            Err(_) => text(&h.target.name),
+        },
         1 => h.ip.map(SortValue::Ip),
         2 => s.last_reply.map(SortValue::Ip),
         3 => Some(SortValue::Number(s.succeed as f64)),
@@ -305,6 +309,17 @@ mod tests {
         // 마지막 두 칸: 마지막 성공/실패 시각 (실패가 없으면 빈 칸)
         assert_eq!(cells[16], csv_field(&fmt_time(Some(at))));
         assert_eq!(cells[17], "\"\"");
+    }
+
+    #[test]
+    fn host_name_sorts_ipv4_numerically_and_names_first() {
+        let hosts = [host(1, "10.0.0.1"), host(2, "8.8.8.8"), host(3, "Example.com")];
+        let mut order: Vec<usize> = (0..hosts.len()).collect();
+        order.sort_by(|&a, &b| {
+            host_sort_value(&hosts[a], 0).partial_cmp(&host_sort_value(&hosts[b], 0)).unwrap()
+        });
+        let names: Vec<&str> = order.iter().map(|&i| hosts[i].target.name.as_str()).collect();
+        assert_eq!(names, ["Example.com", "8.8.8.8", "10.0.0.1"]);
     }
 
     #[test]

@@ -47,6 +47,7 @@ pub(crate) fn korean(en: &str) -> Option<&'static str> {
         "Edit" => "편집",
         "Reset" => "초기화",
         "View" => "보기",
+        "Original Order" => "원래 순서",
         "Show All Hosts" => "모든 호스트 표시",
         "Show Only Failed Hosts" => "실패한 호스트만 표시",
         "Show Only Succeeded Hosts" => "성공한 호스트만 표시",
