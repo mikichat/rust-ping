@@ -16,6 +16,8 @@ pub(crate) fn expand_cidr(text: &str, skip_first: bool, skip_last: bool) -> Opti
     if !(16..=32).contains(&prefix) {
         return None;
     }
+    // /31과 /32에는 네트워크·브로드캐스트 주소가 없으므로 건너뛰지 않는다
+    let (skip_first, skip_last) = if prefix >= 31 { (false, false) } else { (skip_first, skip_last) };
     let size = 1u32 << (32 - prefix);
     let base = u32::from(ip) & !(size - 1);
     let mut list = Vec::new();
@@ -40,9 +42,6 @@ pub(crate) fn parse_targets(text: &str, use_desc: bool, skip_first: bool, skip_l
             if line.is_empty() || line.starts_with('#') {
                 return Vec::new();
             }
-            if let Some(list) = expand_cidr(line, skip_first, skip_last) {
-                return list;
-            }
             let (address, description) = if use_desc {
                 match line.split_once(char::is_whitespace) {
                     Some((addr, desc)) => (addr, desc.trim().to_string()),
@@ -51,6 +50,12 @@ pub(crate) fn parse_targets(text: &str, use_desc: bool, skip_first: bool, skip_l
             } else {
                 (line, String::new())
             };
+            if let Some(list) = expand_cidr(address, skip_first, skip_last) {
+                return list
+                    .into_iter()
+                    .map(|target| Target { description: description.clone(), ..target })
+                    .collect();
+            }
             let (name, port) = match address.rsplit_once(':') {
                 Some((host, port_text)) => match port_text.parse::<u16>() {
                     Ok(port) => (host.to_string(), Some(port)),
@@ -61,4 +66,39 @@ pub(crate) fn parse_targets(text: &str, use_desc: bool, skip_first: bool, skip_l
             vec![Target { name, port, description }]
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cidr_with_description_expands_and_gives_each_target_the_description() {
+        let all = parse_targets("192.168.0.0/30 office", true, false, false);
+        assert_eq!(all.len(), 4);
+        assert_eq!(all[0].name, "192.168.0.0");
+        assert_eq!(all[3].name, "192.168.0.3");
+        assert!(all.iter().all(|t| t.description == "office" && t.port.is_none()));
+
+        let trimmed = parse_targets("192.168.0.0/30 office", true, true, true);
+        assert_eq!(trimmed.len(), 2);
+        assert_eq!(trimmed[0].name, "192.168.0.1");
+        assert_eq!(trimmed[1].name, "192.168.0.2");
+        assert!(trimmed.iter().all(|t| t.description == "office"));
+    }
+
+    #[test]
+    fn slash_32_is_kept_when_skip_flags_are_on() {
+        let targets = parse_targets("10.0.0.5/32", true, true, true);
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].name, "10.0.0.5");
+    }
+
+    #[test]
+    fn slash_31_is_kept_when_skip_flags_are_on() {
+        let targets = parse_targets("10.0.0.4/31", true, true, true);
+        assert_eq!(targets.len(), 2);
+        assert_eq!(targets[0].name, "10.0.0.4");
+        assert_eq!(targets[1].name, "10.0.0.5");
+    }
 }
