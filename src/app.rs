@@ -69,6 +69,59 @@ pub(crate) struct Screenshot {
     pub(crate) done: Arc<AtomicBool>,
 }
 
+// 사용 안내 창의 내용이다. 각 항목은 섹션 제목과 설명 줄들로 이루어진다. 모든 문자열은 tr()을 거치고 i18n 표에 번역이 있어야 한다
+pub(crate) const USER_GUIDE: &[(&str, &[&str])] = &[
+    (
+        "📡 Add hosts",
+        &[
+            "Go to Options > Ping Options and type one address per line.",
+            "host:port (for example server.com:443) checks a TCP connection instead of a ping.",
+            "A range such as 192.168.0.0/24 adds every address in it.",
+            "Turn on 'Use IP-Host Description format' to add a description after an address, like 192.168.0.1 Router.",
+        ],
+    ),
+    (
+        "▶ Start and stop",
+        &[
+            "Use Start Pinging and Stop Pinging on the toolbar to begin or end.",
+            "Turn on 'Ping again every...' in Ping Options to repeat pings every N seconds.",
+            "Ping Timeout and Ping Size set how long to wait for a reply and the size of each ping.",
+        ],
+    ),
+    (
+        "📊 Read the table",
+        &[
+            "A blue dot means the last ping succeeded. A red dot means it failed.",
+            "Click a column title to sort. Click it again to reverse the order. View > Original Order restores it.",
+            "Click a host name to see its ping log at the bottom.",
+            "Use the filter in the toolbar to show only failed or only succeeded hosts.",
+        ],
+    ),
+    (
+        "💾 Save results",
+        &[
+            "File > Save Pings to CSV saves a summary of all hosts.",
+            "File > Save Selected Host Log to CSV saves the log of the host you selected.",
+            "Saved files are placed in the same folder as the program.",
+        ],
+    ),
+    (
+        "⚙ Settings and language",
+        &[
+            "Ping Options and Dark Mode are remembered for next time.",
+            "Turn on 'Start pinging immediately without displaying this dialog-box' to skip this window next time.",
+            "The language follows the Windows display language (Korean or English).",
+        ],
+    ),
+    (
+        "⬆ Updates",
+        &[
+            "Help > Check for Updates... looks for a newer version.",
+            "Update and Restart downloads it, checks its SHA-256 value, and installs it silently.",
+        ],
+    ),
+];
+
 pub(crate) struct App {
     pub(crate) hosts: Vec<Host>,
     // 호스트 id → hosts 안의 위치 (목록이 바뀔 때마다 다시 만든다)
@@ -119,6 +172,8 @@ pub(crate) struct App {
     pub(crate) update_busy: bool,
     pub(crate) update_info: Option<UpdateInfo>,
     pub(crate) show_update: bool,
+    // 사용 안내 창 (Help 메뉴에서 연다)
+    pub(crate) show_guide: bool,
     pub(crate) update_message: String,
     pub(crate) shot: Option<Screenshot>,
 }
@@ -528,6 +583,7 @@ impl App {
             update_busy: auto_check,
             update_info: None,
             show_update: false,
+            show_guide: false,
             update_message: String::new(),
             shot: shot_path.map(|path| Screenshot {
                 path,
@@ -1009,6 +1065,33 @@ impl App {
             });
         self.show_update = open && self.show_update;
     }
+
+    // 사용 안내 창: 비모달이라 목록을 고치거나 핑을 하면서 함께 볼 수 있다
+    pub(crate) fn guide_window(&mut self, ctx: &egui::Context) {
+        if !self.show_guide {
+            return;
+        }
+        let mut open = true;
+        egui::Window::new(tr("User Guide"))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_width(520.0)
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
+                    for (i, &(heading, lines)) in USER_GUIDE.iter().enumerate() {
+                        if i > 0 {
+                            ui.add_space(8.0);
+                        }
+                        ui.heading(tr(heading));
+                        for &line in lines {
+                            ui.label(format!("• {}", tr(line)));
+                        }
+                    }
+                });
+            });
+        self.show_guide = open;
+    }
 }
 
 impl eframe::App for App {
@@ -1144,6 +1227,10 @@ impl eframe::App for App {
                     }
                 });
                 ui.menu_button(tr("Help"), |ui| {
+                    if ui.button(tr("User Guide")).clicked() {
+                        self.show_guide = true;
+                        ui.close();
+                    }
                     if ui.button(tr("Check for Updates...")).clicked() {
                         self.check_updates();
                         ui.close();
@@ -1337,5 +1424,6 @@ impl eframe::App for App {
             self.dialog(&ctx);
         }
         self.update_dialog(&ctx);
+        self.guide_window(&ctx);
     }
 }

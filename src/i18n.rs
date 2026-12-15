@@ -58,6 +58,7 @@ pub(crate) fn korean(en: &str) -> Option<&'static str> {
         "Start Pinging" => "핑 시작",
         "Stop Pinging" => "핑 중지",
         "Help" => "도움말",
+        "User Guide" => "사용 안내",
         "Check for Updates..." => "업데이트 확인...",
         "MultiPing v{} - Rust rebuild" => "MultiPing v{} - Rust 재구현판",
         // 호스트 표와 로그 표 머리글 (CSV 머리글에도 쓰임)
@@ -155,6 +156,86 @@ pub(crate) fn korean(en: &str) -> Option<&'static str> {
         "downloaded file is not a Windows executable" => "받은 파일이 Windows 실행 파일이 아닙니다",
         "release checksum file is not a valid SHA-256 digest" => "릴리스 체크섬 파일이 올바른 SHA-256 값이 아닙니다",
         "downloaded file failed SHA-256 verification" => "받은 파일이 SHA-256 검증에 실패했습니다",
+        // 사용 안내 창 (USER_GUIDE의 섹션 제목과 설명 줄)
+        "📡 Add hosts" => "📡 호스트 추가",
+        "Go to Options > Ping Options and type one address per line." => {
+            "옵션 > 핑 옵션으로 가서 한 줄에 주소를 하나씩 입력합니다."
+        }
+        "host:port (for example server.com:443) checks a TCP connection instead of a ping." => {
+            "host:port 형식(예: server.com:443)은 핑 대신 TCP 연결을 확인합니다."
+        }
+        "A range such as 192.168.0.0/24 adds every address in it." => {
+            "192.168.0.0/24처럼 범위를 쓰면 그 안의 모든 주소를 추가합니다."
+        }
+        "Turn on 'Use IP-Host Description format' to add a description after an address, like 192.168.0.1 Router." => {
+            "'IP-호스트 설명 형식 사용'을 켜면 주소 뒤에 띄어쓰기하고 설명을 쓸 수 있습니다 (예: 192.168.0.1 공유기)."
+        }
+        "▶ Start and stop" => "▶ 시작과 중지",
+        "Use Start Pinging and Stop Pinging on the toolbar to begin or end." => {
+            "도구줄의 핑 시작과 핑 중지로 시작하거나 멈춥니다."
+        }
+        "Turn on 'Ping again every...' in Ping Options to repeat pings every N seconds." => {
+            "핑 옵션에서 '다시 핑하는 간격...'을 켜면 N초마다 다시 핑합니다."
+        }
+        "Ping Timeout and Ping Size set how long to wait for a reply and the size of each ping." => {
+            "핑 제한 시간과 핑 크기는 응답을 기다리는 시간과 핑 한 번의 크기를 정합니다."
+        }
+        "📊 Read the table" => "📊 표 읽는 법",
+        "A blue dot means the last ping succeeded. A red dot means it failed." => {
+            "파란 점은 마지막 핑이 성공했다는 뜻이고, 빨간 점은 실패했다는 뜻입니다."
+        }
+        "Click a column title to sort. Click it again to reverse the order. View > Original Order restores it." => {
+            "열 제목을 누르면 정렬하고, 다시 누르면 역순으로 정렬합니다. 보기 > 원래 순서로 되돌릴 수 있습니다."
+        }
+        "Click a host name to see its ping log at the bottom." => {
+            "호스트 이름을 누르면 아래쪽에 그 호스트의 핑 기록이 나옵니다."
+        }
+        "Use the filter in the toolbar to show only failed or only succeeded hosts." => {
+            "도구줄의 필터로 실패한 호스트나 성공한 호스트만 볼 수 있습니다."
+        }
+        "💾 Save results" => "💾 결과 저장",
+        "File > Save Pings to CSV saves a summary of all hosts." => {
+            "파일 > 핑 결과를 CSV로 저장하면 모든 호스트의 요약을 저장합니다."
+        }
+        "File > Save Selected Host Log to CSV saves the log of the host you selected." => {
+            "파일 > 선택한 호스트 기록을 CSV로 저장하면 선택한 호스트의 기록을 저장합니다."
+        }
+        "Saved files are placed in the same folder as the program." => {
+            "저장한 파일은 프로그램과 같은 폴더에 만들어집니다."
+        }
+        "⚙ Settings and language" => "⚙ 설정과 언어",
+        "Ping Options and Dark Mode are remembered for next time." => {
+            "핑 옵션과 다크 모드는 다음 실행 때도 기억합니다."
+        }
+        "Turn on 'Start pinging immediately without displaying this dialog-box' to skip this window next time." => {
+            "'이 창을 띄우지 않고 바로 핑 시작'을 켜면 다음 실행부터 이 창 없이 바로 시작합니다."
+        }
+        "The language follows the Windows display language (Korean or English)." => {
+            "화면 언어는 Windows 표시 언어를 따릅니다 (한국어 또는 영어)."
+        }
+        "⬆ Updates" => "⬆ 업데이트",
+        "Help > Check for Updates... looks for a newer version." => {
+            "도움말 > 업데이트 확인...에서 더 새로운 버전이 있는지 확인합니다."
+        }
+        "Update and Restart downloads it, checks its SHA-256 value, and installs it silently." => {
+            "'업데이트 후 다시 시작'을 누르면 내려받아 SHA-256 값을 검사한 뒤 조용히 설치합니다."
+        }
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_user_guide_line_has_a_korean_entry() {
+        assert!(korean("User Guide").is_some());
+        for &(heading, lines) in USER_GUIDE {
+            assert!(korean(heading).is_some(), "번역 없음: {heading}");
+            for &line in lines {
+                assert!(korean(line).is_some(), "번역 없음: {line}");
+            }
+        }
+    }
 }
