@@ -1,5 +1,10 @@
 // 메인 창 상태(App)와 메뉴, 표, 핑 옵션 창 등 egui 화면을 그리는 모듈
 use crate::*;
+use egui_extras::{Column, TableBuilder};
+use std::collections::HashMap;
+
+// 전체 호스트에 쌓아 두는 핑 기록 상한 (오래된 기록부터 버린다)
+pub(crate) const MAX_ACCUMULATED_PINGS: usize = 50_000;
 
 pub(crate) struct Host {
     pub(crate) id: u64,
@@ -50,7 +55,13 @@ pub(crate) struct Screenshot {
 
 pub(crate) struct App {
     pub(crate) hosts: Vec<Host>,
+    // 호스트 id → hosts 안의 위치 (목록이 바뀔 때마다 다시 만든다)
+    pub(crate) index: HashMap<u64, usize>,
+    // 전체 기록 순서: 들어온 순서대로 호스트 id를 담는다 (기록 한 건당 한 칸)
+    pub(crate) order: VecDeque<u64>,
     pub(crate) next_id: u64,
+    // 호스트 파일을 읽지 못했는지 (참이면 덮어쓰지 않는다)
+    pub(crate) hosts_unreadable: bool,
     // Ping Options 창 (원본 대화상자와 같은 이름의 항목)
     pub(crate) show_options: bool,
     pub(crate) list_text: String,
@@ -75,6 +86,8 @@ pub(crate) struct App {
     pub(crate) high_res: bool,
     pub(crate) running: bool,
     pub(crate) last_round: Option<Instant>,
+    // 라운드 스레드가 도는 동안 참 (끝나면 스레드가 내린다)
+    pub(crate) round_busy: Arc<AtomicBool>,
     pub(crate) tx: mpsc::Sender<PingResult>,
     pub(crate) rx: mpsc::Receiver<PingResult>,
     pub(crate) selected: Option<u64>,
@@ -121,44 +134,169 @@ pub(crate) fn csv_field(text: &str) -> String {
     format!("\"{}\"", text.replace('"', "\"\""))
 }
 
+// 호스트 한 줄의 CSV 칸들 (HOST_HEADERS와 같은 순서, 18칸)
+pub(crate) fn host_csv_row(h: &Host, high_res: bool) -> Vec<String> {
+    let s = &h.stats;
+    vec![
+        csv_field(&h.target.name),
+        csv_field(&h.ip.map(|i| i.to_string()).unwrap_or_default()),
+        csv_field(&s.last_reply.map(|i| i.to_string()).unwrap_or_default()),
+        s.succeed.to_string(),
+        s.failed.to_string(),
+        s.shown_streak.to_string(),
+        s.max_streak.to_string(),
+        csv_field(&s.percent_failed()),
+        s.sent.to_string(),
+        csv_field(&s.last_status),
+        csv_field(&opt_ms(s.last_ms, high_res)),
+        csv_field(&s.last_ttl.map(|t| t.to_string()).unwrap_or_default()),
+        csv_field(&s.average_ms().map(|v| fmt_ms(v, high_res)).unwrap_or_default()),
+        csv_field(&opt_ms(s.min_ms, high_res)),
+        csv_field(&opt_ms(s.max_ms, high_res)),
+        csv_field(&h.target.description),
+        csv_field(&fmt_time(s.last_succeed_on)),
+        csv_field(&fmt_time(s.last_failed_on)),
+    ]
+}
+
+// 제한 시간 입력칸 값: 1~60000 사이의 정수만 받는다
+pub(crate) fn parse_timeout(text: &str) -> Option<u32> {
+    text.trim().parse::<u32>().ok().filter(|v| (1..=60_000).contains(v))
+}
+
+// 호스트 파일을 읽는다. 파일이 없으면 None, 읽기나 UTF-8 해석에 실패하면 Err.
+// 앞머리의 UTF-8 BOM(U+FEFF)은 떼어 낸다.
+pub(crate) fn read_hosts_file() -> Result<Option<String>, String> {
+    let bytes = match std::fs::read(app_path(HOSTS_FILE)) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.to_string()),
+    };
+    decode_hosts(bytes).map(Some)
+}
+
+// 바이트를 UTF-8 텍스트로 바꾸고 앞머리 BOM을 뗀다
+pub(crate) fn decode_hosts(bytes: Vec<u8>) -> Result<String, String> {
+    let text = String::from_utf8(bytes).map_err(|e| e.to_string())?;
+    Ok(text.trim_start_matches('\u{feff}').to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn host(id: u64, name: &str) -> Host {
+        Host {
+            id,
+            target: Target { name: name.to_string(), port: None, description: "DNS".to_string() },
+            ip: None,
+            stats: Stats::default(),
+            log: VecDeque::new(),
+            last_ok: None,
+        }
+    }
+
+    #[test]
+    fn csv_row_has_one_cell_per_header() {
+        let mut h = host(1, "8.8.8.8");
+        let at = Local::now();
+        h.stats.add(&Record { at, ok: true, ms: Some(12.0), ttl: Some(64), reply: None, status: "OK".into() });
+        let cells = host_csv_row(&h, true);
+        assert_eq!(cells.len(), HOST_HEADERS.len());
+        // 마지막 두 칸: 마지막 성공/실패 시각 (실패가 없으면 빈 칸)
+        assert_eq!(cells[16], csv_field(&fmt_time(Some(at))));
+        assert_eq!(cells[17], "\"\"");
+    }
+
+    #[test]
+    fn timeout_field_accepts_only_1_to_60000() {
+        assert_eq!(parse_timeout(" 1500 "), Some(1500));
+        assert_eq!(parse_timeout("1"), Some(1));
+        assert_eq!(parse_timeout("60000"), Some(60_000));
+        assert_eq!(parse_timeout("0"), None);
+        assert_eq!(parse_timeout("60001"), None);
+        assert_eq!(parse_timeout("-5"), None);
+        assert_eq!(parse_timeout("abc"), None);
+        assert_eq!(parse_timeout(""), None);
+    }
+
+    #[test]
+    fn hosts_text_drops_bom_and_rejects_invalid_utf8() {
+        assert_eq!(decode_hosts(b"\xEF\xBB\xBF8.8.8.8\n".to_vec()).unwrap(), "8.8.8.8\n");
+        assert_eq!(decode_hosts(b"1.1.1.1\n".to_vec()).unwrap(), "1.1.1.1\n");
+        assert!(decode_hosts(vec![0xFF, 0xFE, b'a']).is_err());
+    }
+
+    #[test]
+    fn total_log_is_capped_and_stats_keep_counting() {
+        let mut app = App::new(Some(PathBuf::from("unused.png")));
+        app.applied_text = "1.1.1.1\n2.2.2.2\n".to_string();
+        app.rebuild_hosts();
+        let (a, b) = (app.hosts[0].id, app.hosts[1].id);
+        let at = Local::now();
+        let total = MAX_ACCUMULATED_PINGS + 10;
+        for i in 0..total {
+            let host_id = if i % 2 == 0 { a } else { b };
+            let record = Record { at, ok: true, ms: Some(1.0), ttl: Some(64), reply: None, status: String::new() };
+            app.tx.send(PingResult { host_id, ip: None, record }).unwrap();
+        }
+        app.drain_results();
+        let kept: usize = app.hosts.iter().map(|h| h.log.len()).sum();
+        assert_eq!(kept, MAX_ACCUMULATED_PINGS);
+        assert_eq!(app.order.len(), MAX_ACCUMULATED_PINGS);
+        // 통계는 버린 기록까지 모두 센다
+        let sent: u32 = app.hosts.iter().map(|h| h.stats.sent).sum();
+        assert_eq!(sent as usize, total);
+    }
+}
+
 impl App {
     pub(crate) fn new(shot_path: Option<PathBuf>) -> Self {
         let (tx, rx) = mpsc::channel();
         let (update_tx, update_rx) = mpsc::channel();
         let auto_check = shot_path.is_none();
-        let list = std::fs::read_to_string(app_path(HOSTS_FILE))
-            .unwrap_or_else(|_| SAMPLE_HOSTS.to_string());
+        let saved = load_settings();
+        // 호스트 파일을 읽지 못하면 샘플 목록을 몰래 쓰지 않고, 빈 목록과 오류 메시지를 보여 준다
+        let (list, hosts_unreadable, message) = match read_hosts_file() {
+            Ok(Some(text)) => (text, false, String::new()),
+            Ok(None) => (SAMPLE_HOSTS.to_string(), false, String::new()),
+            Err(e) => (String::new(), true, fill(tr("Could not read the hosts file: {}"), &[&e])),
+        };
         let mut app = App {
             hosts: Vec::new(),
+            index: HashMap::new(),
+            order: VecDeque::new(),
             next_id: 1,
+            hosts_unreadable,
             show_options: true,
             list_text: list.clone(),
             applied_text: list,
-            use_desc: false,
-            skip_first: false,
-            skip_last: true,
-            start_immediately: false,
-            remember_list: true,
-            ping_every: true,
-            interval_secs: DEFAULT_INTERVAL_SECS,
-            timeout_ms: DEFAULT_TIMEOUT_MS,
-            timeout_text: DEFAULT_TIMEOUT_MS.to_string(),
-            ping_size: DEFAULT_PING_SIZE,
-            resolve_every: false,
-            use_ip_options: false,
-            ttl: DEFAULT_TTL,
-            dont_fragment: false,
-            window_title: String::new(),
+            use_desc: saved.use_desc,
+            skip_first: saved.skip_first,
+            skip_last: saved.skip_last,
+            start_immediately: saved.start_immediately,
+            remember_list: saved.remember_list,
+            ping_every: saved.ping_every,
+            interval_secs: saved.interval_secs,
+            timeout_ms: saved.timeout_ms,
+            timeout_text: saved.timeout_ms.to_string(),
+            ping_size: saved.ping_size,
+            resolve_every: saved.resolve_every,
+            use_ip_options: saved.use_ip_options,
+            ttl: saved.ttl,
+            dont_fragment: saved.dont_fragment,
+            window_title: saved.window_title,
             shown_title: APP_TITLE.to_string(),
-            high_res: true,
+            high_res: saved.high_res,
             running: false,
             last_round: None,
+            round_busy: Arc::new(AtomicBool::new(false)),
             tx,
             rx,
             selected: None,
             filter: Filter::All,
-            message: String::new(),
-            dark_mode: load_dark_mode(),
+            message,
+            dark_mode: saved.dark_mode,
             applied_dark: None,
             update_tx,
             update_rx,
@@ -174,7 +312,8 @@ impl App {
             }),
         };
         app.rebuild_hosts();
-        if app.start_immediately {
+        // 저장된 "옵션 창 없이 바로 시작"을 따른다. --screenshot 모드는 옵션 창을 그대로 띄운다
+        if auto_check && app.start_immediately {
             app.show_options = false;
             app.running = true;
         }
@@ -217,16 +356,23 @@ impl App {
             };
             self.hosts.push(host);
         }
-        if self.selected.is_some_and(|id| !self.hosts.iter().any(|h| h.id == id)) {
+        self.index = self.hosts.iter().enumerate().map(|(i, h)| (h.id, i)).collect();
+        // 목록에서 빠진 호스트의 기록만 순서 큐에서 뺀다 (남은 기록의 순서와 개수는 그대로 둔다)
+        let index = &self.index;
+        self.order.retain(|id| index.contains_key(id));
+        if self.selected.is_some_and(|id| !self.index.contains_key(&id)) {
             self.selected = None;
         }
     }
 
-    // Start 를 누르면 목록을 적용하고, 켜져 있으면 파일로 저장한다
+    // Start 를 누르면 목록을 적용하고, 읽을 수 있었던 파일이면 저장한다
     pub(crate) fn apply_list(&mut self) {
         self.applied_text = self.list_text.clone();
         self.rebuild_hosts();
-        if self.remember_list {
+        if self.remember_list && self.hosts_unreadable {
+            // 읽지 못한 원래 파일을 덮어쓰면 내용이 사라지므로 저장하지 않는다
+            self.message = tr("Hosts file could not be read, so the list was not saved").to_string();
+        } else if self.remember_list {
             self.message = match std::fs::write(app_path(HOSTS_FILE), &self.applied_text) {
                 Ok(_) => fill(tr("{} host(s) applied and saved"), &[&self.hosts.len()]),
                 Err(e) => fill(tr("Could not save the list: {}"), &[&e]),
@@ -236,12 +382,49 @@ impl App {
         }
     }
 
+    pub(crate) fn current_settings(&self) -> Settings {
+        Settings {
+            use_desc: self.use_desc,
+            skip_first: self.skip_first,
+            skip_last: self.skip_last,
+            start_immediately: self.start_immediately,
+            remember_list: self.remember_list,
+            ping_every: self.ping_every,
+            interval_secs: self.interval_secs,
+            timeout_ms: self.timeout_ms,
+            ping_size: self.ping_size,
+            resolve_every: self.resolve_every,
+            use_ip_options: self.use_ip_options,
+            ttl: self.ttl,
+            dont_fragment: self.dont_fragment,
+            window_title: self.window_title.clone(),
+            dark_mode: self.dark_mode,
+            high_res: self.high_res,
+        }
+    }
+
+    // 현재 설정을 파일에 저장한다. 실패하면 상태 메시지로 알린다
+    pub(crate) fn persist_settings(&mut self) {
+        if let Err(e) = save_settings(&self.current_settings()) {
+            self.message = fill(tr("Could not save settings: {}"), &[&e]);
+        }
+    }
+
+    // 핑 시작: 이미 도는 중이면 아무것도 하지 않아 라운드가 더 붙지 않는다
+    pub(crate) fn start_pinging(&mut self) {
+        if !self.running {
+            self.running = true;
+            self.last_round = None;
+        }
+    }
+
     pub(crate) fn reset_stats(&mut self) {
         for host in &mut self.hosts {
             host.stats = Stats::default();
             host.log.clear();
             host.last_ok = None;
         }
+        self.order.clear();
         self.message = tr("Statistics reset").to_string();
     }
 
@@ -266,20 +449,34 @@ impl App {
             return;
         }
         let tx = self.tx.clone();
-        std::thread::spawn(move || run_round(jobs, tx));
+        let busy = Arc::clone(&self.round_busy);
+        busy.store(true, Ordering::SeqCst);
+        std::thread::spawn(move || {
+            run_round(jobs, tx);
+            busy.store(false, Ordering::SeqCst);
+        });
     }
 
     pub(crate) fn drain_results(&mut self) {
         while let Ok(result) = self.rx.try_recv() {
-            if let Some(host) = self.hosts.iter_mut().find(|h| h.id == result.host_id) {
-                if result.ip.is_some() {
-                    host.ip = result.ip;
-                }
-                host.stats.add(&result.record);
-                host.last_ok = Some(result.record.ok);
-                host.log.push_back(result.record);
-                while host.log.len() > MAX_LOG_PER_HOST {
-                    host.log.pop_front();
+            let Some(&pos) = self.index.get(&result.host_id) else {
+                continue;
+            };
+            let host = &mut self.hosts[pos];
+            if result.ip.is_some() {
+                host.ip = result.ip;
+            }
+            host.stats.add(&result.record);
+            host.last_ok = Some(result.record.ok);
+            host.log.push_back(result.record);
+            self.order.push_back(host.id);
+            // 전체 기록이 상한을 넘으면 가장 오래된 기록 한 건을 그 호스트 로그에서 뺀다
+            while self.order.len() > MAX_ACCUMULATED_PINGS {
+                let Some(old) = self.order.pop_front() else {
+                    break;
+                };
+                if let Some(&i) = self.index.get(&old) {
+                    self.hosts[i].log.pop_front();
                 }
             }
         }
@@ -291,24 +488,43 @@ impl App {
         out.push_str(&HOST_HEADERS.map(tr).join(","));
         out.push('\n');
         for h in &self.hosts {
-            let s = &h.stats;
+            out.push_str(&host_csv_row(h, self.high_res).join(","));
+            out.push('\n');
+        }
+        self.message = match std::fs::write(&path, out) {
+            Ok(_) => fill(tr("Saved {}"), &[&path.display()]),
+            Err(e) => fill(tr("Could not save CSV: {}"), &[&e]),
+        };
+    }
+
+    // 선택한 호스트의 보관 중인 기록 전부를 시간 순으로 CSV에 쓴다 (UTF-8 BOM)
+    pub(crate) fn save_selected_log(&mut self) {
+        let Some(host) = self.selected.and_then(|id| self.index.get(&id)).map(|&i| &self.hosts[i]) else {
+            return;
+        };
+        // 파일 이름에 쓸 수 없는 문자는 밑줄로 바꾼다
+        let name: String = host
+            .target
+            .name
+            .chars()
+            .map(|c| if "<>:\"/\\|?*".contains(c) || c.is_control() { '_' } else { c })
+            .collect();
+        let path = app_path(&format!(
+            "pinginfo_log_{}_{}.csv",
+            name,
+            Local::now().format("%Y%m%d%H%M%S")
+        ));
+        let mut out = String::from("\u{feff}");
+        let headers = ["Sent On", "Reply IP Address", "Ping Time", "Ping TTL", "Ping Status"];
+        out.push_str(&headers.map(tr).join(","));
+        out.push('\n');
+        for r in &host.log {
             let row = [
-                csv_field(&h.target.name),
-                csv_field(&h.ip.map(|i| i.to_string()).unwrap_or_default()),
-                csv_field(&s.last_reply.map(|i| i.to_string()).unwrap_or_default()),
-                s.succeed.to_string(),
-                s.failed.to_string(),
-                s.shown_streak.to_string(),
-                s.max_streak.to_string(),
-                csv_field(&s.percent_failed()),
-                s.sent.to_string(),
-                csv_field(&s.last_status),
-                csv_field(&opt_ms(s.last_ms, self.high_res)),
-                csv_field(&s.last_ttl.map(|t| t.to_string()).unwrap_or_default()),
-                csv_field(&s.average_ms().map(|v| fmt_ms(v, self.high_res)).unwrap_or_default()),
-                csv_field(&opt_ms(s.min_ms, self.high_res)),
-                csv_field(&opt_ms(s.max_ms, self.high_res)),
-                csv_field(&h.target.description),
+                csv_field(&r.at.format("%Y-%m-%d %H:%M:%S").to_string()),
+                csv_field(&r.reply.map(|i| i.to_string()).unwrap_or_default()),
+                csv_field(&opt_ms(r.ms, self.high_res)),
+                csv_field(&r.ttl.map(|t| t.to_string()).unwrap_or_default()),
+                csv_field(&r.status),
             ];
             out.push_str(&row.join(","));
             out.push('\n');
@@ -357,9 +573,13 @@ impl App {
                         .add(egui::TextEdit::singleline(&mut self.timeout_text).desired_width(70.0))
                         .labelled_by(label.id);
                     if edit.changed() {
-                        if let Ok(v) = self.timeout_text.trim().parse::<u32>() {
-                            self.timeout_ms = v.clamp(1, 60_000);
+                        if let Some(v) = parse_timeout(&self.timeout_text) {
+                            self.timeout_ms = v;
                         }
+                    }
+                    // 입력칸을 떠나면 적용된 값으로 되돌린다
+                    if edit.lost_focus() {
+                        self.timeout_text = self.timeout_ms.to_string();
                     }
                     let before = self.timeout_ms;
                     egui::ComboBox::from_id_salt("timeout_presets")
@@ -372,6 +592,10 @@ impl App {
                         });
                     if self.timeout_ms != before {
                         self.timeout_text = self.timeout_ms.to_string();
+                    }
+                    if parse_timeout(&self.timeout_text).is_none() {
+                        let red = ui.visuals().error_fg_color;
+                        ui.colored_label(red, tr("1~60000 ms"));
                     }
                 });
                 ui.horizontal(|ui| {
@@ -420,6 +644,7 @@ impl App {
         match action {
             Some(DialogAction::Start) => {
                 self.apply_list();
+                self.persist_settings();
                 self.show_options = false;
                 self.running = true;
                 self.last_round = None;
@@ -578,7 +803,7 @@ impl eframe::App for App {
                 egui::Visuals::light()
             });
             if self.applied_dark.is_some() {
-                save_dark_mode(self.dark_mode);
+                self.persist_settings();
             }
             self.applied_dark = Some(self.dark_mode);
         }
@@ -594,22 +819,19 @@ impl eframe::App for App {
             self.shown_title = title;
         }
 
-        // 핑 라운드 시작 (간격마다, 또는 한 번만)
+        // 핑 라운드 시작 (간격마다, 또는 한 번만). 이전 라운드가 아직 돌고 있으면 끝난 뒤에 시작한다
         if self.running {
             let interval = Duration::from_secs(self.interval_secs as u64);
-            match self.last_round {
-                None => {
-                    self.last_round = Some(Instant::now());
-                    self.start_round();
+            let due = match self.last_round {
+                None => true,
+                Some(t) => self.ping_every && t.elapsed() >= interval,
+            };
+            if due && !self.round_busy.load(Ordering::SeqCst) {
+                self.last_round = Some(Instant::now());
+                self.start_round();
+                if !self.ping_every {
+                    self.running = false;
                 }
-                Some(t) if self.ping_every && t.elapsed() >= interval => {
-                    self.last_round = Some(Instant::now());
-                    self.start_round();
-                }
-                _ => {}
-            }
-            if !self.ping_every {
-                self.running = false;
             }
             ctx.request_repaint_after(Duration::from_millis(250));
         }
@@ -648,6 +870,14 @@ impl eframe::App for App {
                         self.save_csv();
                         ui.close();
                     }
+                    let has_selected = self.selected.is_some_and(|id| self.index.contains_key(&id));
+                    if ui
+                        .add_enabled(has_selected, egui::Button::new(tr("Save Selected Host Log to CSV")))
+                        .clicked()
+                    {
+                        self.save_selected_log();
+                        ui.close();
+                    }
                     if ui.button(tr("Exit")).clicked() {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     }
@@ -672,8 +902,7 @@ impl eframe::App for App {
                         ui.close();
                     }
                     if ui.button(tr("Start Pinging")).clicked() {
-                        self.running = true;
-                        self.last_round = None;
+                        self.start_pinging();
                         ui.close();
                     }
                     if ui.button(tr("Stop Pinging")).clicked() {
@@ -698,8 +927,7 @@ impl eframe::App for App {
                     self.show_options = true;
                 }
                 if ui.button(tr("Start Pinging")).clicked() {
-                    self.running = true;
-                    self.last_round = None;
+                    self.start_pinging();
                 }
                 if ui.button(tr("Stop Pinging")).clicked() {
                     self.running = false;
@@ -740,76 +968,118 @@ impl eframe::App for App {
                 ui.label(tr("Click a host in the upper list to see its ping log here."));
                 return;
             };
-            let Some(host) = self.hosts.iter().find(|h| h.id == id) else {
+            let Some(host) = self.index.get(&id).map(|&i| &self.hosts[i]) else {
                 return;
             };
-            ui.label(fill(
-                tr("{}: {} pings logged, showing the latest {}"),
-                &[&host.target.name, &host.log.len(), &SHOW_LOG_ROWS.min(host.log.len())],
-            ));
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                egui::Grid::new("log_grid").striped(true).num_columns(5).show(ui, |ui| {
+            let total = host.log.len();
+            ui.label(fill(tr("{}: {} pings logged"), &[&host.target.name, &total]));
+            let row_height = ui.text_style_height(&egui::TextStyle::Body) + 4.0;
+            let mut table = TableBuilder::new(ui).striped(true).resizable(true);
+            for _ in 0..5 {
+                table = table.column(Column::auto().at_least(60.0));
+            }
+            table
+                .header(row_height, |mut header| {
                     for title in ["Sent On", "Reply IP Address", "Ping Time", "Ping TTL", "Ping Status"] {
-                        ui.strong(tr(title));
+                        header.col(|ui| {
+                            ui.strong(tr(title));
+                        });
                     }
-                    ui.end_row();
-                    for r in host.log.iter().rev().take(SHOW_LOG_ROWS) {
-                        ui.label(r.at.format("%Y-%m-%d %H:%M:%S").to_string());
-                        ui.label(r.reply.map(|i| i.to_string()).unwrap_or_default());
-                        ui.label(opt_ms(r.ms, self.high_res));
-                        ui.label(r.ttl.map(|t| t.to_string()).unwrap_or_default());
-                        ui.label(&r.status);
-                        ui.end_row();
-                    }
+                })
+                .body(|body| {
+                    // 최근 기록부터 보여 주고, 화면에 보이는 줄만 그린다
+                    body.rows(row_height, total, |mut row| {
+                        let r = &host.log[total - 1 - row.index()];
+                        let cells = [
+                            r.at.format("%Y-%m-%d %H:%M:%S").to_string(),
+                            r.reply.map(|i| i.to_string()).unwrap_or_default(),
+                            opt_ms(r.ms, self.high_res),
+                            r.ttl.map(|t| t.to_string()).unwrap_or_default(),
+                            r.status.clone(),
+                        ];
+                        for text in cells {
+                            row.col(|ui| {
+                                ui.label(text);
+                            });
+                        }
+                    });
                 });
-            });
         });
 
         egui::CentralPanel::default().show(ui, |ui| {
+            let shown: Vec<&Host> = self.hosts.iter().filter(|h| self.filter.allows(h.last_ok)).collect();
+            let row_height = ui.text_style_height(&egui::TextStyle::Body) + 4.0;
             let mut clicked: Option<u64> = None;
-            egui::ScrollArea::both().show(ui, |ui| {
-                egui::Grid::new("host_grid").striped(true).num_columns(HOST_HEADERS.len()).show(ui, |ui| {
-                    for title in HOST_HEADERS {
-                        ui.strong(tr(title));
-                    }
-                    ui.end_row();
-                    for h in self.hosts.iter().filter(|h| self.filter.allows(h.last_ok)) {
-                        let s = &h.stats;
-                        ui.horizontal(|ui| {
-                            let (icon_rect, _) = ui.allocate_exact_size(
-                                egui::vec2(12.0, 16.0),
-                                egui::Sense::hover(),
-                            );
-                            if let Some(color) = host_status_color(h.last_ok) {
-                                ui.painter().circle_filled(icon_rect.center(), 4.0, color);
+            // 표는 세로 스크롤만 가지므로, 넘치는 열은 바깥 가로 스크롤로 본다
+            egui::ScrollArea::horizontal().auto_shrink([false, false]).show(ui, |ui| {
+                let mut table = TableBuilder::new(ui)
+                    .striped(true)
+                    .resizable(true)
+                    .sense(egui::Sense::click());
+                for _ in HOST_HEADERS {
+                    table = table.column(Column::auto().at_least(40.0));
+                }
+                table
+                    .header(row_height, |mut header| {
+                        for title in HOST_HEADERS {
+                            header.col(|ui| {
+                                ui.strong(tr(title));
+                            });
+                        }
+                    })
+                    .body(|body| {
+                        // 화면에 보이는 줄만 그린다
+                        body.rows(row_height, shown.len(), |mut row| {
+                            let h = shown[row.index()];
+                            row.set_selected(self.selected == Some(h.id));
+                            row.col(|ui| {
+                                ui.horizontal(|ui| {
+                                    let (icon_rect, _) = ui.allocate_exact_size(
+                                        egui::vec2(12.0, 16.0),
+                                        egui::Sense::hover(),
+                                    );
+                                    if let Some(color) = host_status_color(h.last_ok) {
+                                        ui.painter().circle_filled(icon_rect.center(), 4.0, color);
+                                    }
+                                    if ui
+                                        .selectable_label(self.selected == Some(h.id), &h.target.name)
+                                        .clicked()
+                                    {
+                                        clicked = Some(h.id);
+                                    }
+                                });
+                            });
+                            let s = &h.stats;
+                            let cells: [String; 17] = [
+                                h.ip.map(|i| i.to_string()).unwrap_or_default(),
+                                s.last_reply.map(|i| i.to_string()).unwrap_or_default(),
+                                s.succeed.to_string(),
+                                s.failed.to_string(),
+                                s.shown_streak.to_string(),
+                                s.max_streak.to_string(),
+                                s.percent_failed(),
+                                s.sent.to_string(),
+                                s.last_status.clone(),
+                                opt_ms(s.last_ms, self.high_res),
+                                s.last_ttl.map(|t| t.to_string()).unwrap_or_default(),
+                                s.average_ms().map(|v| fmt_ms(v, self.high_res)).unwrap_or_default(),
+                                opt_ms(s.min_ms, self.high_res),
+                                opt_ms(s.max_ms, self.high_res),
+                                h.target.description.clone(),
+                                fmt_time(s.last_succeed_on),
+                                fmt_time(s.last_failed_on),
+                            ];
+                            for text in cells {
+                                row.col(|ui| {
+                                    ui.label(text);
+                                });
                             }
-                            if ui
-                                .selectable_label(self.selected == Some(h.id), &h.target.name)
-                                .clicked()
-                            {
+                            // 이름 칸 밖의 다른 칸을 눌러도 호스트가 선택된다
+                            if row.response().clicked() {
                                 clicked = Some(h.id);
                             }
                         });
-                        ui.label(h.ip.map(|i| i.to_string()).unwrap_or_default());
-                        ui.label(s.last_reply.map(|i| i.to_string()).unwrap_or_default());
-                        ui.label(s.succeed.to_string());
-                        ui.label(s.failed.to_string());
-                        ui.label(s.shown_streak.to_string());
-                        ui.label(s.max_streak.to_string());
-                        ui.label(s.percent_failed());
-                        ui.label(s.sent.to_string());
-                        ui.label(&s.last_status);
-                        ui.label(opt_ms(s.last_ms, self.high_res));
-                        ui.label(s.last_ttl.map(|t| t.to_string()).unwrap_or_default());
-                        ui.label(s.average_ms().map(|v| fmt_ms(v, self.high_res)).unwrap_or_default());
-                        ui.label(opt_ms(s.min_ms, self.high_res));
-                        ui.label(opt_ms(s.max_ms, self.high_res));
-                        ui.label(&h.target.description);
-                        ui.label(fmt_time(s.last_succeed_on));
-                        ui.label(fmt_time(s.last_failed_on));
-                        ui.end_row();
-                    }
-                });
+                    });
             });
             if let Some(id) = clicked {
                 self.selected = Some(id);
