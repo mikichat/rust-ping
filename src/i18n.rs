@@ -124,7 +124,12 @@ pub(crate) fn korean(en: &str) -> Option<&'static str> {
         "Click a host in the upper list to see its ping log here." => {
             "위 목록에서 호스트를 누르면 여기에 핑 기록이 나옵니다."
         }
-        "{}: {} pings logged, showing the latest {}" => "{}: 핑 {}건 기록, 최근 {}건 표시",
+        "{}: {} pings logged" => "{}: 핑 {}건 기록",
+        "Save Selected Host Log to CSV" => "선택한 호스트 기록을 CSV로 저장",
+        "Could not save settings: {}" => "설정을 저장하지 못했습니다: {}",
+        "Could not read the hosts file: {}" => "호스트 파일을 읽지 못했습니다: {}",
+        "Hosts file could not be read, so the list was not saved" => "호스트 파일을 읽지 못해 목록을 저장하지 않았습니다",
+        "1~60000 ms" => "1~60000 ms 범위",
         "{} host(s) applied and saved" => "호스트 {}개 적용 및 저장",
         "Could not save the list: {}" => "목록을 저장하지 못했습니다: {}",
         "{} host(s) applied" => "호스트 {}개 적용",
