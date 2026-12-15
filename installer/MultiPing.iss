@@ -43,6 +43,8 @@ RestartApplications=no
 ; 제거 항목(프로그램 추가/제거) 이름과 아이콘.
 UninstallDisplayName={#MyAppName}
 UninstallDisplayIcon={app}\{#MyAppExeName}
+; 설치 프로그램(MultiPingSetup) 자체 아이콘. 경로는 이 스크립트 위치 기준 상대 경로다.
+SetupIconFile=..\assets\icon\multiping.ico
 
 [Files]
 Source: "{#SourceExe}"; DestDir: "{app}"; DestName: "{#MyAppExeName}"; Flags: ignoreversion
