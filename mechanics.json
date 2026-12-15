@@ -1,0 +1,23 @@
+{
+  "version": 1,
+  "values": [
+    {"name": "ping interval default", "group": "ping", "value": 30, "unit": "s", "source": "function 0x1400026e4 (PingEverySeconds default)"},
+    {"name": "ping timeout default", "group": "ping", "value": 1000, "unit": "ms", "source": "function 0x1400026e4 (PingTimeout default)"},
+    {"name": "ping size default", "group": "ping", "value": 32, "unit": "bytes", "source": "function 0x1400026e4 (PingSize default); function 0x14000d160 (size 0 becomes 32)"},
+    {"name": "ping size max", "group": "ping", "value": 65535, "unit": "bytes", "source": "function 0x14000d160 (0xffff cap)"},
+    {"name": "ping TTL default", "group": "ping", "value": 64, "source": "function 0x1400026e4 (TTL default 0x40); sent only when Use IP Options is on"},
+    {"name": "max concurrent pings", "group": "ping", "value": 100, "source": "function 0x1400026e4 (MaxConcurrentPings default)"},
+    {"name": "max accumulated pings per host", "group": "ping", "value": 50000, "source": "function 0x1400026e4 (MaxAccumulatedPings default); the original caps the total across hosts"},
+    {"name": "high resolution ping time", "group": "display", "value": true, "source": "function 0x1400026e4 (HighResolutionTimer default 1); function 0x140003478"},
+    {"name": "ping time decimals when high resolution", "group": "display", "value": 3, "source": "function 0x140003478 (format %0.3f)"},
+    {"name": "ping time decimals otherwise", "group": "display", "value": 0, "source": "function 0x140003478 (format %0.0f)"},
+    {"name": "percent failed multiplier", "group": "stats", "value": 100, "unit": "%", "source": "function 0x1400034c0 (column 8); constant 100.0 at 0x140021480"},
+    {"name": "percent failed decimals", "group": "stats", "value": 2, "source": "function 0x1400034c0 (column 8, format %0.2f)"},
+    {"name": "ping time unit factor", "group": "timing", "value": 1000, "unit": "ms per s", "source": "function 0x14000cdf8 (constant 1000.0 at 0x140021468)"},
+    {"name": "tcp connect timeout error code", "group": "timing", "value": 10060, "source": "function 0x14001c5f8 (WSAETIMEDOUT 0x274c)"},
+    {"name": "round trigger", "group": "timing", "value": "interval after last round start", "source": "function 0x140018b5c (WM_TIMER branch)"},
+    {"name": "consecutive failed count keeps last value after success", "group": "stats", "value": true, "source": "help file PingInfoView.html, version 1.65 note"},
+    {"name": "start pinging immediately at launch", "group": "ping", "value": false, "source": "function 0x1400026e4 (StartPingImmediately default 0)"},
+    {"name": "remember hosts list", "group": "ping", "value": true, "source": "function 0x1400026e4 (RememberHosts default 1)"}
+  ]
+}

@@ -1,0 +1,1151 @@
+// 여러 호스트를 주기적으로 핑하고 통계 표와 상세 로그를 보여주는 데스크톱 핑 모니터
+use chrono::{DateTime, Local};
+use eframe::egui;
+use std::collections::VecDeque;
+use std::ffi::c_void;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::{Duration, Instant};
+
+// 원본 기본값 (MECHANICS.md 참고)
+const DEFAULT_INTERVAL_SECS: u32 = 30;
+const DEFAULT_TIMEOUT_MS: u32 = 1000;
+const DEFAULT_PING_SIZE: u32 = 32;
+const DEFAULT_TTL: u32 = 64;
+const MAX_CONCURRENT: usize = 100;
+const MAX_LOG_PER_HOST: usize = 50_000;
+const SHOW_LOG_ROWS: usize = 500;
+const APP_TITLE: &str = "PingInfoView";
+
+const HOSTS_FILE: &str = "pinginfo_hosts.txt";
+const SETTINGS_FILE: &str = "pinginfo_settings.txt";
+const SAMPLE_HOSTS: &str = "8.8.8.8\n1.1.1.1\n";
+
+const HOST_HEADERS: [&str; 18] = [
+    "Host Name",
+    "IP Address",
+    "Reply IP Address",
+    "Succeed Count",
+    "Failed Count",
+    "Consecutive Failed Count",
+    "Max Consecutive Failed Count",
+    "% Failed",
+    "Total Sent Pings",
+    "Last Ping Status",
+    "Last Ping Time",
+    "Last Ping TTL",
+    "Average Ping Time",
+    "Minimum Ping Time",
+    "Maximum Ping Time",
+    "Description",
+    "Last Succeed On",
+    "Last Failed On",
+];
+
+#[repr(C)]
+struct IpOptionInformation {
+    ttl: u8,
+    tos: u8,
+    flags: u8,
+    options_size: u8,
+    options_data: *mut u8,
+}
+
+#[repr(C)]
+struct IcmpEchoReply {
+    address: u32,
+    status: u32,
+    round_trip_time: u32,
+    data_size: u16,
+    reserved: u16,
+    data: *mut c_void,
+    options: IpOptionInformation,
+}
+
+#[link(name = "iphlpapi")]
+unsafe extern "system" {
+    fn IcmpCreateFile() -> isize;
+    fn IcmpCloseHandle(handle: isize) -> i32;
+    fn IcmpSendEcho(
+        handle: isize,
+        dest: u32,
+        request: *const c_void,
+        request_size: u16,
+        options: *const IpOptionInformation,
+        reply: *mut c_void,
+        reply_size: u32,
+        timeout: u32,
+    ) -> u32;
+}
+
+#[derive(Clone, PartialEq)]
+struct Target {
+    name: String,
+    port: Option<u16>,
+    description: String,
+}
+
+#[derive(Clone)]
+struct Record {
+    at: DateTime<Local>,
+    ok: bool,
+    ms: Option<f32>,
+    ttl: Option<u8>,
+    reply: Option<Ipv4Addr>,
+    status: String,
+}
+
+#[derive(Default, Clone)]
+struct Stats {
+    sent: u32,
+    succeed: u32,
+    failed: u32,
+    streak: u32,
+    shown_streak: u32,
+    max_streak: u32,
+    sum_ms: f64,
+    min_ms: Option<f32>,
+    max_ms: Option<f32>,
+    last_status: String,
+    last_ms: Option<f32>,
+    last_ttl: Option<u8>,
+    last_reply: Option<Ipv4Addr>,
+    last_succeed_on: Option<DateTime<Local>>,
+    last_failed_on: Option<DateTime<Local>>,
+}
+
+impl Stats {
+    fn add(&mut self, r: &Record) {
+        self.sent += 1;
+        self.last_status = r.status.clone();
+        self.last_ms = r.ms;
+        self.last_ttl = r.ttl;
+        if r.reply.is_some() {
+            self.last_reply = r.reply;
+        }
+        if r.ok {
+            self.succeed += 1;
+            // 원본: 연속 실패 값은 성공 후에도 마지막 값을 그대로 보여준다
+            self.streak = 0;
+            let ms = r.ms.unwrap_or(0.0);
+            self.sum_ms += ms as f64;
+            self.min_ms = Some(self.min_ms.map_or(ms, |m| m.min(ms)));
+            self.max_ms = Some(self.max_ms.map_or(ms, |m| m.max(ms)));
+            self.last_succeed_on = Some(r.at);
+        } else {
+            self.failed += 1;
+            self.streak += 1;
+            self.shown_streak = self.streak;
+            self.max_streak = self.max_streak.max(self.streak);
+            self.last_failed_on = Some(r.at);
+        }
+    }
+
+    // 원본과 같이 소수 둘째 자리까지, 값이 0이면 "0"으로 표시
+    fn percent_failed(&self) -> String {
+        if self.sent == 0 {
+            return String::new();
+        }
+        let text = format!("{:.2}", self.failed as f64 * 100.0 / self.sent as f64);
+        if text == "0.00" {
+            "0%".to_string()
+        } else {
+            format!("{text}%")
+        }
+    }
+
+    fn average_ms(&self) -> Option<f32> {
+        (self.succeed > 0).then(|| (self.sum_ms / self.succeed as f64) as f32)
+    }
+}
+
+struct Host {
+    id: u64,
+    target: Target,
+    ip: Option<Ipv4Addr>,
+    stats: Stats,
+    log: VecDeque<Record>,
+    last_ok: Option<bool>,
+}
+
+struct Job {
+    host_id: u64,
+    target: Target,
+    ip: Option<Ipv4Addr>,
+    timeout_ms: u32,
+    size: u32,
+    ip_options: Option<(u8, u8)>,
+}
+
+struct PingResult {
+    host_id: u64,
+    ip: Option<Ipv4Addr>,
+    record: Record,
+}
+
+#[derive(PartialEq, Clone, Copy)]
+enum Filter {
+    All,
+    FailedOnly,
+    SucceededOnly,
+}
+
+impl Filter {
+    fn allows(self, last_ok: Option<bool>) -> bool {
+        match self {
+            Filter::All => true,
+            Filter::FailedOnly => last_ok == Some(false),
+            Filter::SucceededOnly => last_ok == Some(true),
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Filter::All => "Show All Hosts",
+            Filter::FailedOnly => "Show Only Failed Hosts",
+            Filter::SucceededOnly => "Show Only Succeeded Hosts",
+        }
+    }
+}
+
+#[derive(PartialEq, Clone, Copy)]
+enum DialogAction {
+    Start,
+    Cancel,
+}
+
+struct Screenshot {
+    path: PathBuf,
+    frames: u32,
+    requested: bool,
+    done: Arc<AtomicBool>,
+}
+
+struct App {
+    hosts: Vec<Host>,
+    next_id: u64,
+    // Ping Options 창 (원본 대화상자와 같은 이름의 항목)
+    show_options: bool,
+    list_text: String,
+    applied_text: String,
+    use_desc: bool,
+    skip_first: bool,
+    skip_last: bool,
+    start_immediately: bool,
+    remember_list: bool,
+    ping_every: bool,
+    interval_secs: u32,
+    timeout_ms: u32,
+    timeout_text: String,
+    ping_size: u32,
+    resolve_every: bool,
+    use_ip_options: bool,
+    ttl: u32,
+    dont_fragment: bool,
+    window_title: String,
+    shown_title: String,
+    // 실행 상태
+    high_res: bool,
+    running: bool,
+    last_round: Option<Instant>,
+    tx: mpsc::Sender<PingResult>,
+    rx: mpsc::Receiver<PingResult>,
+    selected: Option<u64>,
+    filter: Filter,
+    message: String,
+    dark_mode: bool,
+    applied_dark: Option<bool>,
+    shot: Option<Screenshot>,
+}
+
+fn app_path(name: &str) -> PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join(name)))
+        .unwrap_or_else(|| PathBuf::from(name))
+}
+
+fn load_dark_mode() -> bool {
+    std::fs::read_to_string(app_path(SETTINGS_FILE))
+        .map(|text| text.trim() == "dark")
+        .unwrap_or(false)
+}
+
+fn save_dark_mode(dark: bool) {
+    let _ = std::fs::write(app_path(SETTINGS_FILE), if dark { "dark\n" } else { "light\n" });
+}
+
+fn elapsed_ms(start: Instant) -> f32 {
+    start.elapsed().as_secs_f64() as f32 * 1000.0
+}
+
+fn fmt_ms(ms: f32, high_res: bool) -> String {
+    if high_res {
+        format!("{ms:.3}")
+    } else {
+        format!("{ms:.0}")
+    }
+}
+
+fn opt_ms(ms: Option<f32>, high_res: bool) -> String {
+    ms.map(|v| fmt_ms(v, high_res)).unwrap_or_default()
+}
+
+fn fmt_time(t: Option<DateTime<Local>>) -> String {
+    t.map(|v| v.format("%Y-%m-%d %H:%M:%S").to_string()).unwrap_or_default()
+}
+
+fn csv_field(text: &str) -> String {
+    format!("\"{}\"", text.replace('"', "\"\""))
+}
+
+// CIDR(예: 192.168.0.0/24)을 주소 목록으로 펼친다. 16~32비트만 받는다
+fn expand_cidr(text: &str, skip_first: bool, skip_last: bool) -> Option<Vec<Target>> {
+    let (addr, prefix) = text.split_once('/')?;
+    let ip: Ipv4Addr = addr.trim().parse().ok()?;
+    let prefix: u32 = prefix.trim().parse().ok()?;
+    if !(16..=32).contains(&prefix) {
+        return None;
+    }
+    let size = 1u32 << (32 - prefix);
+    let base = u32::from(ip) & !(size - 1);
+    let mut list = Vec::new();
+    for offset in 0..size {
+        if (offset == 0 && skip_first) || (offset == size - 1 && skip_last) {
+            continue;
+        }
+        list.push(Target {
+            name: Ipv4Addr::from(base + offset).to_string(),
+            port: None,
+            description: String::new(),
+        });
+    }
+    Some(list)
+}
+
+// 줄마다 "주소[:포트]"를 읽는다. 설명 형식을 켜면 뒤의 글자를 설명으로 쓴다
+fn parse_targets(text: &str, use_desc: bool, skip_first: bool, skip_last: bool) -> Vec<Target> {
+    text.lines()
+        .flat_map(|line| {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                return Vec::new();
+            }
+            if let Some(list) = expand_cidr(line, skip_first, skip_last) {
+                return list;
+            }
+            let (address, description) = if use_desc {
+                match line.split_once(char::is_whitespace) {
+                    Some((addr, desc)) => (addr, desc.trim().to_string()),
+                    None => (line, String::new()),
+                }
+            } else {
+                (line, String::new())
+            };
+            let (name, port) = match address.rsplit_once(':') {
+                Some((host, port_text)) => match port_text.parse::<u16>() {
+                    Ok(port) => (host.to_string(), Some(port)),
+                    Err(_) => (address.to_string(), None),
+                },
+                None => (address.to_string(), None),
+            };
+            vec![Target { name, port, description }]
+        })
+        .collect()
+}
+
+fn status_text(code: u32) -> String {
+    match code {
+        0 => "Success".to_string(),
+        11002 => "Destination Net Unreachable".to_string(),
+        11003 => "Destination Host Unreachable".to_string(),
+        11004 => "Destination Protocol Unreachable".to_string(),
+        11009 => "Packet Too Big".to_string(),
+        11010 => "Request Timeout".to_string(),
+        11013 => "TTL Expired In Transit".to_string(),
+        11014 => "TTL Expired In Reassemble".to_string(),
+        other => format!("Error {other}"),
+    }
+}
+
+fn resolve(name: &str) -> Option<Ipv4Addr> {
+    if let Ok(ip) = name.parse::<Ipv4Addr>() {
+        return Some(ip);
+    }
+    (name, 0)
+        .to_socket_addrs()
+        .ok()?
+        .find_map(|addr| match addr.ip() {
+            IpAddr::V4(v4) => Some(v4),
+            IpAddr::V6(_) => None,
+        })
+}
+
+type Outcome = (bool, Option<f32>, Option<u8>, Option<Ipv4Addr>, String);
+
+fn tcp_ping(ip: Ipv4Addr, port: u16, timeout_ms: u32) -> Outcome {
+    let addr = SocketAddr::new(IpAddr::V4(ip), port);
+    let start = Instant::now();
+    match TcpStream::connect_timeout(&addr, Duration::from_millis(timeout_ms.max(1) as u64)) {
+        Ok(_) => (true, Some(elapsed_ms(start)), None, Some(ip), status_text(0)),
+        Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+            (false, None, None, None, status_text(11010))
+        }
+        Err(_) => (false, None, None, None, "Connection Failed".to_string()),
+    }
+}
+
+fn icmp_ping(ip: Ipv4Addr, icmp: isize, timeout_ms: u32, size: u32, ip_options: Option<(u8, u8)>) -> Outcome {
+    if icmp == -1 || icmp == 0 {
+        return (false, None, None, None, "Ping Channel Failed".to_string());
+    }
+    let size = if size == 0 { DEFAULT_PING_SIZE } else { size.min(65_535) };
+    let payload = vec![0x61u8; size as usize];
+    let reply_bytes = std::mem::size_of::<IcmpEchoReply>() + size as usize + 8;
+    let mut buffer = vec![0u64; reply_bytes / 8 + 1];
+    let options = ip_options.map(|(ttl, flags)| IpOptionInformation {
+        ttl,
+        tos: 0,
+        flags,
+        options_size: 0,
+        options_data: std::ptr::null_mut(),
+    });
+    let options_ptr = options
+        .as_ref()
+        .map_or(std::ptr::null(), |o| o as *const IpOptionInformation);
+    let dest = u32::from_le_bytes(ip.octets());
+    let start = Instant::now();
+    // SAFETY: 응답 버퍼는 ICMP_ECHO_REPLY 크기 이상으로 잡았고 8바이트 정렬되어 있다.
+    let count = unsafe {
+        IcmpSendEcho(
+            icmp,
+            dest,
+            payload.as_ptr() as *const c_void,
+            size as u16,
+            options_ptr,
+            buffer.as_mut_ptr() as *mut c_void,
+            reply_bytes as u32,
+            timeout_ms,
+        )
+    };
+    let elapsed = elapsed_ms(start);
+    if count == 0 {
+        let code = std::io::Error::last_os_error().raw_os_error().unwrap_or(0) as u32;
+        return (false, None, None, None, status_text(code));
+    }
+    // SAFETY: 위에서 응답이 돌아왔으므로 버퍼 앞부분은 ICMP_ECHO_REPLY이다.
+    let reply = unsafe { &*(buffer.as_ptr() as *const IcmpEchoReply) };
+    let reply_ip = Ipv4Addr::from(reply.address.to_le_bytes());
+    if reply.status == 0 {
+        (true, Some(elapsed), Some(reply.options.ttl), Some(reply_ip), status_text(0))
+    } else {
+        (false, None, None, Some(reply_ip), status_text(reply.status))
+    }
+}
+
+fn do_ping(job: &Job, icmp: isize) -> PingResult {
+    let at = Local::now();
+    let Some(ip) = job.ip.or_else(|| resolve(&job.target.name)) else {
+        return PingResult {
+            host_id: job.host_id,
+            ip: None,
+            record: Record {
+                at,
+                ok: false,
+                ms: None,
+                ttl: None,
+                reply: None,
+                status: "Bad Host Name".to_string(),
+            },
+        };
+    };
+    let (ok, ms, ttl, reply, status) = match job.target.port {
+        Some(port) => tcp_ping(ip, port, job.timeout_ms),
+        None => icmp_ping(ip, icmp, job.timeout_ms, job.size, job.ip_options),
+    };
+    PingResult {
+        host_id: job.host_id,
+        ip: Some(ip),
+        record: Record { at, ok, ms, ttl, reply, status },
+    }
+}
+
+// 한 번의 라운드를 최대 MAX_CONCURRENT개의 스레드로 나눠 처리한다
+fn run_round(jobs: Vec<Job>, tx: mpsc::Sender<PingResult>) {
+    let count = jobs.len().min(MAX_CONCURRENT);
+    let queue = Arc::new(Mutex::new(VecDeque::from(jobs)));
+    let mut handles = Vec::new();
+    for _ in 0..count {
+        let queue = Arc::clone(&queue);
+        let tx = tx.clone();
+        handles.push(std::thread::spawn(move || {
+            // SAFETY: 핑 채널은 스레드마다 한 번 열고 끝에 닫는다.
+            let icmp = unsafe { IcmpCreateFile() };
+            loop {
+                let job = queue.lock().unwrap().pop_front();
+                let Some(job) = job else { break };
+                let _ = tx.send(do_ping(&job, icmp));
+            }
+            if icmp != -1 && icmp != 0 {
+                // SAFETY: 위에서 연 핸들을 한 번만 닫는다.
+                unsafe { IcmpCloseHandle(icmp) };
+            }
+        }));
+    }
+    for handle in handles {
+        let _ = handle.join();
+    }
+}
+
+fn setup_fonts(ctx: &egui::Context) {
+    // 한글 파일 이름이나 설명을 그리려면 Windows 기본 한글 글꼴이 필요하다
+    let Ok(bytes) = std::fs::read("C:/Windows/Fonts/malgun.ttf") else {
+        return;
+    };
+    let mut fonts = egui::FontDefinitions::default();
+    fonts
+        .font_data
+        .insert("malgun".to_owned(), Arc::new(egui::FontData::from_owned(bytes)));
+    for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+        fonts.families.entry(family).or_default().push("malgun".to_owned());
+    }
+    ctx.set_fonts(fonts);
+}
+
+impl App {
+    fn new(shot_path: Option<PathBuf>) -> Self {
+        let (tx, rx) = mpsc::channel();
+        let list = std::fs::read_to_string(app_path(HOSTS_FILE))
+            .unwrap_or_else(|_| SAMPLE_HOSTS.to_string());
+        let mut app = App {
+            hosts: Vec::new(),
+            next_id: 1,
+            show_options: true,
+            list_text: list.clone(),
+            applied_text: list,
+            use_desc: false,
+            skip_first: false,
+            skip_last: true,
+            start_immediately: false,
+            remember_list: true,
+            ping_every: true,
+            interval_secs: DEFAULT_INTERVAL_SECS,
+            timeout_ms: DEFAULT_TIMEOUT_MS,
+            timeout_text: DEFAULT_TIMEOUT_MS.to_string(),
+            ping_size: DEFAULT_PING_SIZE,
+            resolve_every: false,
+            use_ip_options: false,
+            ttl: DEFAULT_TTL,
+            dont_fragment: false,
+            window_title: String::new(),
+            shown_title: APP_TITLE.to_string(),
+            high_res: true,
+            running: false,
+            last_round: None,
+            tx,
+            rx,
+            selected: None,
+            filter: Filter::All,
+            message: String::new(),
+            dark_mode: load_dark_mode(),
+            applied_dark: None,
+            shot: shot_path.map(|path| Screenshot {
+                path,
+                frames: 0,
+                requested: false,
+                done: Arc::new(AtomicBool::new(false)),
+            }),
+        };
+        app.rebuild_hosts();
+        if app.start_immediately {
+            app.show_options = false;
+            app.running = true;
+        }
+        app
+    }
+
+    fn new_host(&mut self, target: Target) -> Host {
+        let id = self.next_id;
+        self.next_id += 1;
+        Host { id, target, ip: None, stats: Stats::default(), log: VecDeque::new(), last_ok: None }
+    }
+
+    // 목록을 다시 읽되 같은 호스트의 통계는 그대로 둔다
+    fn rebuild_hosts(&mut self) {
+        let targets = parse_targets(&self.applied_text, self.use_desc, self.skip_first, self.skip_last);
+        let mut old = std::mem::take(&mut self.hosts);
+        for target in targets {
+            let found = old
+                .iter()
+                .position(|h| h.target.name == target.name && h.target.port == target.port);
+            let host = match found {
+                Some(pos) => {
+                    let mut kept = old.remove(pos);
+                    kept.target.description = target.description;
+                    kept
+                }
+                None => self.new_host(target),
+            };
+            self.hosts.push(host);
+        }
+        if self.selected.is_some_and(|id| !self.hosts.iter().any(|h| h.id == id)) {
+            self.selected = None;
+        }
+    }
+
+    // Start 를 누르면 목록을 적용하고, 켜져 있으면 파일로 저장한다
+    fn apply_list(&mut self) {
+        self.applied_text = self.list_text.clone();
+        self.rebuild_hosts();
+        if self.remember_list {
+            self.message = match std::fs::write(app_path(HOSTS_FILE), &self.applied_text) {
+                Ok(_) => format!("{} host(s) applied and saved", self.hosts.len()),
+                Err(e) => format!("Could not save the list: {e}"),
+            };
+        } else {
+            self.message = format!("{} host(s) applied", self.hosts.len());
+        }
+    }
+
+    fn reset_stats(&mut self) {
+        for host in &mut self.hosts {
+            host.stats = Stats::default();
+            host.log.clear();
+            host.last_ok = None;
+        }
+        self.message = "Statistics reset".to_string();
+    }
+
+    fn start_round(&mut self) {
+        let timeout_ms = self.timeout_ms.max(1);
+        let ip_options = self
+            .use_ip_options
+            .then(|| (self.ttl.clamp(1, 255) as u8, if self.dont_fragment { 0x02 } else { 0 }));
+        let jobs: Vec<Job> = self
+            .hosts
+            .iter()
+            .map(|h| Job {
+                host_id: h.id,
+                target: h.target.clone(),
+                ip: if self.resolve_every { None } else { h.ip },
+                timeout_ms,
+                size: self.ping_size,
+                ip_options,
+            })
+            .collect();
+        if jobs.is_empty() {
+            return;
+        }
+        let tx = self.tx.clone();
+        std::thread::spawn(move || run_round(jobs, tx));
+    }
+
+    fn drain_results(&mut self) {
+        while let Ok(result) = self.rx.try_recv() {
+            if let Some(host) = self.hosts.iter_mut().find(|h| h.id == result.host_id) {
+                if result.ip.is_some() {
+                    host.ip = result.ip;
+                }
+                host.stats.add(&result.record);
+                host.last_ok = Some(result.record.ok);
+                host.log.push_back(result.record);
+                while host.log.len() > MAX_LOG_PER_HOST {
+                    host.log.pop_front();
+                }
+            }
+        }
+    }
+
+    fn save_csv(&mut self) {
+        let path = app_path(&format!("pinginfo_export_{}.csv", Local::now().format("%Y%m%d%H%M%S")));
+        let mut out = String::from("\u{feff}");
+        out.push_str(&HOST_HEADERS.join(","));
+        out.push('\n');
+        for h in &self.hosts {
+            let s = &h.stats;
+            let row = [
+                csv_field(&h.target.name),
+                csv_field(&h.ip.map(|i| i.to_string()).unwrap_or_default()),
+                csv_field(&s.last_reply.map(|i| i.to_string()).unwrap_or_default()),
+                s.succeed.to_string(),
+                s.failed.to_string(),
+                s.shown_streak.to_string(),
+                s.max_streak.to_string(),
+                csv_field(&s.percent_failed()),
+                s.sent.to_string(),
+                csv_field(&s.last_status),
+                csv_field(&opt_ms(s.last_ms, self.high_res)),
+                csv_field(&s.last_ttl.map(|t| t.to_string()).unwrap_or_default()),
+                csv_field(&s.average_ms().map(|v| fmt_ms(v, self.high_res)).unwrap_or_default()),
+                csv_field(&opt_ms(s.min_ms, self.high_res)),
+                csv_field(&opt_ms(s.max_ms, self.high_res)),
+                csv_field(&h.target.description),
+            ];
+            out.push_str(&row.join(","));
+            out.push('\n');
+        }
+        self.message = match std::fs::write(&path, out) {
+            Ok(_) => format!("Saved {}", path.display()),
+            Err(e) => format!("Could not save CSV: {e}"),
+        };
+    }
+
+    fn dialog(&mut self, ctx: &egui::Context) {
+        let mut action: Option<DialogAction> = None;
+        let mut open = self.show_options;
+        egui::Window::new("Ping Options")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                let list_label = ui.label("Addresses list to ping:");
+                ui.add(
+                    egui::TextEdit::multiline(&mut self.list_text)
+                        .desired_rows(8)
+                        .desired_width(f32::INFINITY),
+                )
+                .labelled_by(list_label.id);
+                ui.checkbox(&mut self.use_desc, "Use IP-Host Description format");
+                ui.checkbox(
+                    &mut self.start_immediately,
+                    "Start pinging immediately without displaying this dialog-box",
+                );
+                ui.checkbox(&mut self.remember_list, "Remember addresses list");
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut self.ping_every, "Ping again every...");
+                    ui.add_enabled(
+                        self.ping_every,
+                        egui::DragValue::new(&mut self.interval_secs).range(1..=86_400),
+                    );
+                    ui.label("seconds");
+                });
+                ui.horizontal(|ui| {
+                    let label = ui.label("Ping Timeout (in ms):");
+                    // 원본처럼 입력칸에 직접 쓰고, 옆의 목록에서 고를 수도 있다
+                    let edit = ui
+                        .add(egui::TextEdit::singleline(&mut self.timeout_text).desired_width(70.0))
+                        .labelled_by(label.id);
+                    if edit.changed() {
+                        if let Ok(v) = self.timeout_text.trim().parse::<u32>() {
+                            self.timeout_ms = v.clamp(1, 60_000);
+                        }
+                    }
+                    let before = self.timeout_ms;
+                    egui::ComboBox::from_id_salt("timeout_presets")
+                        .width(24.0)
+                        .selected_text("")
+                        .show_ui(ui, |ui| {
+                            for preset in [500u32, 1000, 1500, 2000, 3000, 5000] {
+                                ui.selectable_value(&mut self.timeout_ms, preset, preset.to_string());
+                            }
+                        });
+                    if self.timeout_ms != before {
+                        self.timeout_text = self.timeout_ms.to_string();
+                    }
+                });
+                ui.horizontal(|ui| {
+                    let label = ui.label("Ping Size (in bytes):");
+                    ui.add(egui::DragValue::new(&mut self.ping_size).range(0..=65_535))
+                        .labelled_by(label.id);
+                });
+                ui.label("When CIDR is specified:");
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut self.skip_first, "Skip the first address");
+                    ui.checkbox(&mut self.skip_last, "Skip the last address");
+                });
+                ui.checkbox(
+                    &mut self.resolve_every,
+                    "Resolve host name to IP address on every ping",
+                );
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut self.use_ip_options, "Use IP Options:");
+                    let ttl_label = ui.label("Time To Live:");
+                    ui.add_enabled(
+                        self.use_ip_options,
+                        egui::DragValue::new(&mut self.ttl).range(1..=255),
+                    )
+                    .labelled_by(ttl_label.id);
+                    ui.add_enabled(
+                        self.use_ip_options,
+                        egui::Checkbox::new(&mut self.dont_fragment, "Don't Fragment"),
+                    );
+                });
+                ui.horizontal(|ui| {
+                    let title_label = ui.label("Window Title:");
+                    ui.add(egui::TextEdit::singleline(&mut self.window_title).desired_width(260.0))
+                        .labelled_by(title_label.id);
+                });
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button("Start").clicked() {
+                        action = Some(DialogAction::Start);
+                    }
+                    if ui.button("Cancel").clicked() {
+                        action = Some(DialogAction::Cancel);
+                    }
+                });
+            });
+        self.show_options = open;
+        match action {
+            Some(DialogAction::Start) => {
+                self.apply_list();
+                self.show_options = false;
+                self.running = true;
+                self.last_round = None;
+            }
+            Some(DialogAction::Cancel) => {
+                self.list_text = self.applied_text.clone();
+                self.show_options = false;
+            }
+            None => {}
+        }
+    }
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        self.drain_results();
+
+        // 다크 모드 설정 적용 및 저장
+        if self.applied_dark != Some(self.dark_mode) {
+            ctx.set_visuals(if self.dark_mode {
+                egui::Visuals::dark()
+            } else {
+                egui::Visuals::light()
+            });
+            if self.applied_dark.is_some() {
+                save_dark_mode(self.dark_mode);
+            }
+            self.applied_dark = Some(self.dark_mode);
+        }
+
+        // 창 제목 (Window Title 항목)
+        let title = if self.window_title.trim().is_empty() {
+            APP_TITLE.to_string()
+        } else {
+            self.window_title.trim().to_string()
+        };
+        if title != self.shown_title {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+            self.shown_title = title;
+        }
+
+        // 핑 라운드 시작 (간격마다, 또는 한 번만)
+        if self.running {
+            let interval = Duration::from_secs(self.interval_secs as u64);
+            match self.last_round {
+                None => {
+                    self.last_round = Some(Instant::now());
+                    self.start_round();
+                }
+                Some(t) if self.ping_every && t.elapsed() >= interval => {
+                    self.last_round = Some(Instant::now());
+                    self.start_round();
+                }
+                _ => {}
+            }
+            if !self.ping_every {
+                self.running = false;
+            }
+            ctx.request_repaint_after(Duration::from_millis(250));
+        }
+
+        // --screenshot 모드: 약 120프레임 뒤 창 그림을 PNG로 저장하고 종료한다
+        if let Some(shot) = &mut self.shot {
+            shot.frames += 1;
+            if shot.frames >= 120 && !shot.requested {
+                shot.requested = true;
+                let path = shot.path.clone();
+                let done = Arc::clone(&shot.done);
+                ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(
+                    egui::ScreenshotCallback::new(move |image| {
+                        let [w, h] = image.resolution();
+                        if let Some(buf) =
+                            image::RgbaImage::from_raw(w as u32, h as u32, image.as_raw().to_vec())
+                        {
+                            if let Err(e) = buf.save(&path) {
+                                eprintln!("save failed: {e}");
+                            }
+                        }
+                        done.store(true, Ordering::SeqCst);
+                    }),
+                ));
+            }
+            if shot.done.load(Ordering::SeqCst) || shot.frames > 600 {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            ctx.request_repaint();
+        }
+
+        egui::Panel::top("menu").show(ui, |ui| {
+            egui::MenuBar::new().ui(ui, |ui| {
+                ui.menu_button("File", |ui| {
+                    if ui.button("Save Pings to CSV").clicked() {
+                        self.save_csv();
+                        ui.close();
+                    }
+                    if ui.button("Exit").clicked() {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                });
+                ui.menu_button("Edit", |ui| {
+                    if ui.button("Reset").clicked() {
+                        self.reset_stats();
+                        ui.close();
+                    }
+                });
+                ui.menu_button("View", |ui| {
+                    ui.radio_value(&mut self.filter, Filter::All, Filter::All.label());
+                    ui.radio_value(&mut self.filter, Filter::FailedOnly, Filter::FailedOnly.label());
+                    ui.radio_value(&mut self.filter, Filter::SucceededOnly, Filter::SucceededOnly.label());
+                    ui.separator();
+                    ui.checkbox(&mut self.high_res, "High Resolution Ping Time");
+                    ui.checkbox(&mut self.dark_mode, "Dark Mode");
+                });
+                ui.menu_button("Options", |ui| {
+                    if ui.button("Ping Options").clicked() {
+                        self.show_options = true;
+                        ui.close();
+                    }
+                    if ui.button("Start Pinging").clicked() {
+                        self.running = true;
+                        self.last_round = None;
+                        ui.close();
+                    }
+                    if ui.button("Stop Pinging").clicked() {
+                        self.running = false;
+                        ui.close();
+                    }
+                });
+                ui.menu_button("Help", |ui| {
+                    ui.label("PingInfoView - Rust rebuild");
+                });
+            });
+        });
+
+        egui::Panel::top("toolbar").show(ui, |ui| {
+            ui.horizontal(|ui| {
+                if ui.button("Ping Options").clicked() {
+                    self.show_options = true;
+                }
+                if ui.button("Start Pinging").clicked() {
+                    self.running = true;
+                    self.last_round = None;
+                }
+                if ui.button("Stop Pinging").clicked() {
+                    self.running = false;
+                }
+                ui.separator();
+                egui::ComboBox::from_id_salt("filter")
+                    .selected_text(self.filter.label())
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.filter, Filter::All, Filter::All.label());
+                        ui.selectable_value(&mut self.filter, Filter::FailedOnly, Filter::FailedOnly.label());
+                        ui.selectable_value(&mut self.filter, Filter::SucceededOnly, Filter::SucceededOnly.label());
+                    });
+                ui.separator();
+                if ui.selectable_label(self.dark_mode, "Dark Mode").clicked() {
+                    self.dark_mode = !self.dark_mode;
+                }
+            });
+        });
+
+        egui::Panel::bottom("status").show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let state = if self.running { "Pinging" } else { "Stopped" };
+                let next = match (self.running, self.last_round) {
+                    (true, Some(t)) if self.ping_every => {
+                        let left = (self.interval_secs as i64 - t.elapsed().as_secs() as i64).max(0);
+                        format!("Next ping in {left} s")
+                    }
+                    _ => String::new(),
+                };
+                ui.label(format!("{state} | {} item(s) | {next}", self.hosts.len()));
+                ui.separator();
+                ui.label(&self.message);
+            });
+        });
+
+        egui::Panel::bottom("log").resizable(true).default_size(220.0).show(ui, |ui| {
+            let Some(id) = self.selected else {
+                ui.label("Click a host in the upper list to see its ping log here.");
+                return;
+            };
+            let Some(host) = self.hosts.iter().find(|h| h.id == id) else {
+                return;
+            };
+            ui.label(format!(
+                "{}: {} pings logged, showing the latest {}",
+                host.target.name,
+                host.log.len(),
+                SHOW_LOG_ROWS.min(host.log.len())
+            ));
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                egui::Grid::new("log_grid").striped(true).num_columns(5).show(ui, |ui| {
+                    for title in ["Sent On", "Reply IP Address", "Ping Time", "Ping TTL", "Ping Status"] {
+                        ui.strong(title);
+                    }
+                    ui.end_row();
+                    for r in host.log.iter().rev().take(SHOW_LOG_ROWS) {
+                        ui.label(r.at.format("%Y-%m-%d %H:%M:%S").to_string());
+                        ui.label(r.reply.map(|i| i.to_string()).unwrap_or_default());
+                        ui.label(opt_ms(r.ms, self.high_res));
+                        ui.label(r.ttl.map(|t| t.to_string()).unwrap_or_default());
+                        ui.label(&r.status);
+                        ui.end_row();
+                    }
+                });
+            });
+        });
+
+        egui::CentralPanel::default().show(ui, |ui| {
+            let mut clicked: Option<u64> = None;
+            egui::ScrollArea::both().show(ui, |ui| {
+                egui::Grid::new("host_grid").striped(true).num_columns(HOST_HEADERS.len()).show(ui, |ui| {
+                    for title in HOST_HEADERS {
+                        ui.strong(title);
+                    }
+                    ui.end_row();
+                    for h in self.hosts.iter().filter(|h| self.filter.allows(h.last_ok)) {
+                        let s = &h.stats;
+                        if ui
+                            .selectable_label(self.selected == Some(h.id), &h.target.name)
+                            .clicked()
+                        {
+                            clicked = Some(h.id);
+                        }
+                        ui.label(h.ip.map(|i| i.to_string()).unwrap_or_default());
+                        ui.label(s.last_reply.map(|i| i.to_string()).unwrap_or_default());
+                        ui.label(s.succeed.to_string());
+                        ui.label(s.failed.to_string());
+                        ui.label(s.shown_streak.to_string());
+                        ui.label(s.max_streak.to_string());
+                        ui.label(s.percent_failed());
+                        ui.label(s.sent.to_string());
+                        ui.label(&s.last_status);
+                        ui.label(opt_ms(s.last_ms, self.high_res));
+                        ui.label(s.last_ttl.map(|t| t.to_string()).unwrap_or_default());
+                        ui.label(s.average_ms().map(|v| fmt_ms(v, self.high_res)).unwrap_or_default());
+                        ui.label(opt_ms(s.min_ms, self.high_res));
+                        ui.label(opt_ms(s.max_ms, self.high_res));
+                        ui.label(&h.target.description);
+                        ui.label(fmt_time(s.last_succeed_on));
+                        ui.label(fmt_time(s.last_failed_on));
+                        ui.end_row();
+                    }
+                });
+            });
+            if let Some(id) = clicked {
+                self.selected = Some(id);
+            }
+        });
+
+        if self.show_options {
+            self.dialog(&ctx);
+        }
+    }
+}
+
+fn main() -> eframe::Result {
+    let args: Vec<String> = std::env::args().collect();
+    let shot_path = args
+        .iter()
+        .position(|a| a == "--screenshot")
+        .and_then(|i| args.get(i + 1))
+        .map(PathBuf::from);
+
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title(APP_TITLE)
+        .with_inner_size([1200.0, 700.0]);
+    if shot_path.is_some() {
+        // 사진 찍기 모드: 포커스를 빼앗지 않고 다른 창 뒤에서도 그린다
+        viewport = viewport.with_active(false);
+        #[cfg(windows)]
+        {
+            viewport = viewport.with_window_level(egui::WindowLevel::AlwaysOnBottom);
+        }
+    }
+    let options = eframe::NativeOptions {
+        viewport,
+        ..Default::default()
+    };
+    eframe::run_native(
+        APP_TITLE,
+        options,
+        Box::new(move |cc| {
+            cc.egui_ctx.set_visuals(if load_dark_mode() {
+                egui::Visuals::dark()
+            } else {
+                egui::Visuals::light()
+            });
+            setup_fonts(&cc.egui_ctx);
+            Ok(Box::new(App::new(shot_path)))
+        }),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_hosts_with_port_and_description() {
+        let targets = parse_targets("# 주석\n8.8.8.8 DNS\nexample.com:443 웹\n\n", true, false, false);
+        assert_eq!(targets.len(), 2);
+        assert_eq!(targets[0].name, "8.8.8.8");
+        assert_eq!(targets[0].port, None);
+        assert_eq!(targets[0].description, "DNS");
+        assert_eq!(targets[1].name, "example.com");
+        assert_eq!(targets[1].port, Some(443));
+    }
+
+    #[test]
+    fn description_is_ignored_when_format_is_off() {
+        let targets = parse_targets("example.com:443\n# 주석\n", false, false, false);
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].name, "example.com");
+        assert_eq!(targets[0].port, Some(443));
+        assert_eq!(targets[0].description, "");
+    }
+
+    #[test]
+    fn cidr_expands_and_skips_network_and_broadcast() {
+        let all = parse_targets("192.168.0.0/30", false, false, false);
+        assert_eq!(all.len(), 4);
+        assert_eq!(all[0].name, "192.168.0.0");
+        let trimmed = parse_targets("192.168.0.0/30", false, true, true);
+        assert_eq!(trimmed.len(), 2);
+        assert_eq!(trimmed[0].name, "192.168.0.1");
+        assert_eq!(trimmed[1].name, "192.168.0.2");
+    }
+
+    #[test]
+    fn percent_and_average_follow_original_rules() {
+        let mut s = Stats::default();
+        let at = Local::now();
+        let ok = |ms: f32| Record { at, ok: true, ms: Some(ms), ttl: Some(64), reply: None, status: String::new() };
+        let bad = Record { at, ok: false, ms: None, ttl: None, reply: None, status: String::new() };
+        s.add(&ok(10.0));
+        s.add(&ok(30.0));
+        s.add(&bad);
+        assert_eq!(s.percent_failed(), "33.33%");
+        assert_eq!(s.average_ms(), Some(20.0));
+        assert_eq!(s.max_streak, 1);
+        assert_eq!(Stats::default().percent_failed(), "");
+    }
+
+    #[test]
+    fn icmp_loopback_answers() {
+        // SAFETY: 테스트에서 핑 핸들을 열고 바로 닫는다.
+        let icmp = unsafe { IcmpCreateFile() };
+        let (ok, ms, _, _, status) = icmp_ping(Ipv4Addr::LOCALHOST, icmp, 1000, 32, None);
+        unsafe { IcmpCloseHandle(icmp) };
+        assert!(ok, "loopback ping failed: {status}");
+        assert!(ms.is_some());
+    }
+}

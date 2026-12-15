@@ -1,0 +1,5 @@
+/target
+/shots
+pinginfo_hosts.txt
+pinginfo_settings.txt
+pinginfo_export_*.csv
