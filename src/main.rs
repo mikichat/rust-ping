@@ -3,6 +3,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod favorites;
 mod i18n;
 mod net;
 mod settings;
@@ -10,6 +11,7 @@ mod stats;
 mod targets;
 mod update;
 pub(crate) use app::*;
+pub(crate) use favorites::*;
 pub(crate) use i18n::*;
 pub(crate) use net::*;
 pub(crate) use settings::*;
@@ -39,6 +41,7 @@ pub(crate) const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub(crate) const HOSTS_FILE: &str = "pinginfo_hosts.txt";
 pub(crate) const SETTINGS_FILE: &str = "pinginfo_settings.txt";
+pub(crate) const FAVORITES_FILE: &str = "pinginfo_favorites.json";
 pub(crate) const SAMPLE_HOSTS: &str = "8.8.8.8\n1.1.1.1\n";
 
 pub(crate) const HOST_HEADERS: [&str; 18] = [

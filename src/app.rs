@@ -151,6 +151,8 @@ pub(crate) fn toggle_switch(ui: &mut egui::Ui, on: &mut bool) -> egui::Response 
 pub(crate) enum DialogAction {
     Start,
     Cancel,
+    SaveFavorite,
+    DeleteFavorite,
 }
 
 pub(crate) struct Screenshot {
@@ -197,6 +199,14 @@ pub(crate) const USER_GUIDE: &[(&str, &[&str])] = &[
         ],
     ),
     (
+        "⭐ Favorites",
+        &[
+            "In Ping Options, type a name next to Favorites and press Add to Favorites to save the current list.",
+            "Pick a saved name from the list to load it, or press Delete to remove it.",
+            "The Favorites menu loads a saved list and starts pinging right away.",
+        ],
+    ),
+    (
         "⚙ Settings and language",
         &[
             "Ping Options and Dark Mode are remembered for next time.",
@@ -226,6 +236,10 @@ pub(crate) struct App {
     pub(crate) show_options: bool,
     pub(crate) list_text: String,
     pub(crate) applied_text: String,
+    // 즐겨찾기 (이름 붙인 주소 목록). 파일을 읽지 못하면 덮어쓰지 않는다
+    pub(crate) favorites: Vec<Favorite>,
+    pub(crate) favorites_unreadable: bool,
+    pub(crate) favorite_name: String,
     pub(crate) use_desc: bool,
     pub(crate) skip_first: bool,
     pub(crate) skip_last: bool,
@@ -632,6 +646,10 @@ impl App {
             Ok(None) => (SAMPLE_HOSTS.to_string(), false, String::new()),
             Err(e) => (String::new(), true, fill(tr("Could not read the hosts file: {}"), &[&e])),
         };
+        let (favorites, favorites_unreadable, message) = match read_favorites_file() {
+            Ok(favs) => (favs, false, message),
+            Err(e) => (Vec::new(), true, fill(tr("Could not read the favorites file: {}"), &[&e])),
+        };
         let mut app = App {
             hosts: Vec::new(),
             index: HashMap::new(),
@@ -641,6 +659,9 @@ impl App {
             show_options: true,
             list_text: list.clone(),
             applied_text: list,
+            favorites,
+            favorites_unreadable,
+            favorite_name: String::new(),
             use_desc: saved.use_desc,
             skip_first: saved.skip_first,
             skip_last: saved.skip_last,
@@ -752,6 +773,65 @@ impl App {
         } else {
             self.message = fill(tr("{} host(s) applied"), &[&self.hosts.len()]);
         }
+    }
+
+    // 즐겨찾기를 파일에 쓴다. 읽지 못한 파일은 덮어쓰지 않는다. 성공하면 true
+    pub(crate) fn persist_favorites(&mut self) -> bool {
+        if self.favorites_unreadable {
+            self.message = tr("Favorites file could not be read, so favorites were not saved").to_string();
+            return false;
+        }
+        match write_favorites_file(&self.favorites) {
+            Ok(_) => true,
+            Err(e) => {
+                self.message = fill(tr("Could not save favorites: {}"), &[&e]);
+                false
+            }
+        }
+    }
+
+    // 입력칸의 이름으로 지금 주소 목록을 즐겨찾기에 넣는다 (같은 이름이면 바꾼다)
+    pub(crate) fn save_favorite(&mut self) {
+        let name = self.favorite_name.trim().to_string();
+        if name.is_empty() {
+            return;
+        }
+        let replaced = upsert_favorite(&mut self.favorites, &name, &self.list_text);
+        self.favorite_name = name.clone();
+        if self.persist_favorites() {
+            let text = if replaced { tr("Updated favorite '{}'") } else { tr("Added favorite '{}'") };
+            self.message = fill(text, &[&name]);
+        }
+    }
+
+    pub(crate) fn delete_favorite(&mut self) {
+        let Some(pos) = find_favorite(&self.favorites, &self.favorite_name) else {
+            return;
+        };
+        let removed = self.favorites.remove(pos);
+        if self.persist_favorites() {
+            self.message = fill(tr("Deleted favorite '{}'"), &[&removed.name]);
+        }
+    }
+
+    // 즐겨찾기 목록을 입력칸에 불러온다 (적용은 Start 를 눌러야 한다)
+    pub(crate) fn load_favorite(&mut self, pos: usize) {
+        if let Some(f) = self.favorites.get(pos) {
+            self.list_text = f.list.clone();
+            self.favorite_name = f.name.clone();
+        }
+    }
+
+    // 메뉴에서 고른 즐겨찾기를 바로 적용하고 새 라운드부터 핑한다
+    pub(crate) fn run_favorite(&mut self, pos: usize) {
+        let Some(name) = self.favorites.get(pos).map(|f| f.name.clone()) else {
+            return;
+        };
+        self.load_favorite(pos);
+        self.apply_list();
+        self.running = true;
+        self.last_round = None;
+        self.message = fill(tr("Loaded favorite '{}' ({} host(s))"), &[&name, &self.hosts.len()]);
     }
 
     pub(crate) fn current_settings(&self) -> Settings {
@@ -916,6 +996,39 @@ impl App {
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
+                let mut load: Option<usize> = None;
+                ui.horizontal(|ui| {
+                    let fav_label = ui.label(tr("Favorites:"));
+                    egui::ComboBox::from_id_salt("favorites")
+                        .width(150.0)
+                        .selected_text(if self.favorites.is_empty() { tr("(none)") } else { tr("Select...") })
+                        .show_ui(ui, |ui| {
+                            for (i, f) in self.favorites.iter().enumerate() {
+                                if ui.selectable_label(f.name == self.favorite_name, &f.name).clicked() {
+                                    load = Some(i);
+                                }
+                            }
+                        })
+                        .response
+                        .labelled_by(fav_label.id);
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.favorite_name)
+                            .hint_text(tr("Name"))
+                            .desired_width(140.0),
+                    );
+                    let name_ok = !self.favorite_name.trim().is_empty();
+                    let exists = find_favorite(&self.favorites, &self.favorite_name).is_some();
+                    let save_text = if exists { tr("Update Favorite") } else { tr("Add to Favorites") };
+                    if ui.add_enabled(name_ok, egui::Button::new(format!("⭐ {save_text}"))).clicked() {
+                        action = Some(DialogAction::SaveFavorite);
+                    }
+                    if ui.add_enabled(exists, egui::Button::new(tr("Delete"))).clicked() {
+                        action = Some(DialogAction::DeleteFavorite);
+                    }
+                });
+                if let Some(i) = load {
+                    self.load_favorite(i);
+                }
                 let list_label = ui.label(tr("Addresses list to ping:"));
                 ui.add(
                     egui::TextEdit::multiline(&mut self.list_text)
@@ -1025,6 +1138,8 @@ impl App {
                 self.list_text = self.applied_text.clone();
                 self.show_options = false;
             }
+            Some(DialogAction::SaveFavorite) => self.save_favorite(),
+            Some(DialogAction::DeleteFavorite) => self.delete_favorite(),
             None => {}
         }
     }
@@ -1315,6 +1430,27 @@ impl eframe::App for App {
                     if ui.button(tr("Stop Pinging")).clicked() {
                         self.running = false;
                         ui.close();
+                    }
+                });
+                ui.menu_button(tr("Favorites"), |ui| {
+                    if ui.button(tr("Add Current List to Favorites...")).clicked() {
+                        self.list_text = self.applied_text.clone();
+                        self.show_options = true;
+                        ui.close();
+                    }
+                    ui.separator();
+                    if self.favorites.is_empty() {
+                        ui.weak(tr("(none)"));
+                    }
+                    let mut run = None;
+                    for (i, f) in self.favorites.iter().enumerate() {
+                        if ui.button(format!("⭐ {}", f.name)).clicked() {
+                            run = Some(i);
+                            ui.close();
+                        }
+                    }
+                    if let Some(i) = run {
+                        self.run_favorite(i);
                     }
                 });
                 ui.menu_button(tr("Help"), |ui| {

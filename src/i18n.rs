@@ -99,6 +99,24 @@ pub(crate) fn korean(en: &str) -> Option<&'static str> {
         "Bad Host Name" => "잘못된 호스트 이름",
         // 핑 옵션 창
         "Addresses list to ping:" => "핑할 주소 목록:",
+        "Favorites:" => "즐겨찾기:",
+        "Favorites" => "즐겨찾기",
+        "(none)" => "(없음)",
+        "Select..." => "선택...",
+        "Name" => "이름",
+        "Add to Favorites" => "즐겨찾기에 추가",
+        "Update Favorite" => "즐겨찾기 갱신",
+        "Delete" => "삭제",
+        "Add Current List to Favorites..." => "현재 목록을 즐겨찾기에 추가...",
+        "Added favorite '{}'" => "즐겨찾기 '{}' 추가함",
+        "Updated favorite '{}'" => "즐겨찾기 '{}' 갱신함",
+        "Deleted favorite '{}'" => "즐겨찾기 '{}' 삭제함",
+        "Loaded favorite '{}' ({} host(s))" => "즐겨찾기 '{}' 불러옴 (호스트 {}개)",
+        "Could not save favorites: {}" => "즐겨찾기를 저장하지 못했습니다: {}",
+        "Could not read the favorites file: {}" => "즐겨찾기 파일을 읽지 못했습니다: {}",
+        "Favorites file could not be read, so favorites were not saved" => {
+            "즐겨찾기 파일을 읽지 못해 즐겨찾기를 저장하지 않았습니다"
+        }
         "Use IP-Host Description format" => "IP-호스트 설명 형식 사용",
         "Start pinging immediately without displaying this dialog-box" => {
             "이 창을 띄우지 않고 바로 핑 시작"
@@ -202,6 +220,16 @@ pub(crate) fn korean(en: &str) -> Option<&'static str> {
         }
         "Saved files are placed in the same folder as the program." => {
             "저장한 파일은 프로그램과 같은 폴더에 만들어집니다."
+        }
+        "⭐ Favorites" => "⭐ 즐겨찾기",
+        "In Ping Options, type a name next to Favorites and press Add to Favorites to save the current list." => {
+            "핑 옵션 창의 즐겨찾기 옆에 이름을 쓰고 '즐겨찾기에 추가'를 누르면 지금 목록이 저장됩니다."
+        }
+        "Pick a saved name from the list to load it, or press Delete to remove it." => {
+            "저장한 이름을 목록에서 고르면 불러오고, '삭제'를 누르면 지웁니다."
+        }
+        "The Favorites menu loads a saved list and starts pinging right away." => {
+            "즐겨찾기 메뉴에서 고르면 저장한 목록을 바로 적용해 핑을 시작합니다."
         }
         "⚙ Settings and language" => "⚙ 설정과 언어",
         "Ping Options and Dark Mode are remembered for next time." => {
